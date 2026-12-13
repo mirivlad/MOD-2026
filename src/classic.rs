@@ -55,6 +55,8 @@ impl Node {
 }
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub balanced_attention: bool,
     pub retention: f64,
     pub local_boost: f64,
     pub local_inhibition: f64,
@@ -75,6 +77,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            balanced_attention: false,
             retention: 0.2,
             local_boost: 0.1,
             local_inhibition: 0.3,
@@ -139,6 +142,8 @@ pub struct Transition {
     pub preliminary: Vec<f64>,
     pub activity: Vec<f64>,
     pub group_means: [f64; GROUPS],
+    #[serde(default)]
+    pub group_scores: Option<[f64; GROUPS]>,
     pub local_winners: [Option<usize>; GROUPS],
     pub group_winner: Option<usize>,
     pub selected: Option<usize>,
@@ -156,6 +161,8 @@ pub struct Network {
     rng: u64,
     probe: Option<Probe>,
     patterns: BTreeSet<Vec<usize>>,
+    #[serde(default)]
+    group_fatigue: [f64; GROUPS],
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -167,6 +174,8 @@ struct NetworkState {
     rng: u64,
     probe: Option<Probe>,
     patterns: BTreeSet<Vec<usize>>,
+    #[serde(default)]
+    group_fatigue: [f64; GROUPS],
 }
 impl TryFrom<NetworkState> for Network {
     type Error = &'static str;
@@ -179,6 +188,7 @@ impl TryFrom<NetworkState> for Network {
             rng: s.rng,
             probe: s.probe,
             patterns: s.patterns,
+            group_fatigue: s.group_fatigue,
         };
         n.validate_state().map_err(|_| "invalid C0 network")?;
         Ok(n)
@@ -197,7 +207,8 @@ impl Network {
     pub(crate) fn validate_state(&self) -> Result<(), Error> {
         self.config.validate()?;
         let n = self.nodes.len();
-        if n == 0
+        if !self.group_fatigue.iter().copied().all(unit)
+            || n == 0
             || self.edges.len() > self.config.max_edges
             || self.nodes.iter().any(|v| {
                 !unit(v.activity)
@@ -304,6 +315,7 @@ impl Network {
             rng: seed,
             probe: None,
             patterns: BTreeSet::new(),
+            group_fatigue: [0.0; GROUPS],
         })
     }
     /// Experimental intergenerational inheritance; not an original MOD-2 rule.
@@ -316,6 +328,7 @@ impl Network {
             n.activity = 0.0;
             n.fatigue = 0.0;
         }
+        child.group_fatigue = [0.0; GROUPS];
         child.tick = 0;
         child.rng = seed;
         child
@@ -372,6 +385,9 @@ impl Network {
         if c.max_edges < self.edges.len() {
             return Err(Error::InvalidValue);
         }
+        if self.config.balanced_attention != c.balanced_attention {
+            self.group_fatigue = [0.0; GROUPS];
+        }
         self.config = c;
         Ok(())
     }
@@ -387,14 +403,30 @@ impl Network {
             .iter()
             .map(|n| c.retention * n.activity + n.role.input(&inputs))
             .collect();
-        for e in &self.edges {
-            preliminary[e.to] += self.nodes[e.from].activity * e.weight;
+        if c.balanced_attention {
+            let mut synaptic = vec![0.0; self.nodes.len()];
+            let mut budget = vec![0.0_f64; self.nodes.len()];
+            for e in &self.edges {
+                synaptic[e.to] += self.nodes[e.from].activity * e.weight;
+                budget[e.to] += e.weight.abs();
+            }
+            for i in 0..preliminary.len() {
+                preliminary[i] += synaptic[i] / budget[i].max(1.0);
+            }
+        } else {
+            for e in &self.edges {
+                preliminary[e.to] += self.nodes[e.from].activity * e.weight;
+            }
         }
         if preliminary.iter().any(|a| !a.is_finite()) {
             return Err(Error::NumericOverflow);
         }
         for (i, a) in preliminary.iter_mut().enumerate() {
-            *a = (*a - self.nodes[i].fatigue).clamp(0.0, 1.0);
+            *a = if c.balanced_attention {
+                (a.clamp(0.0, 1.0) - self.nodes[i].fatigue).max(0.0)
+            } else {
+                (*a - self.nodes[i].fatigue).clamp(0.0, 1.0)
+            };
         }
         let mut means = [0.0; GROUPS];
         let mut counts = [0usize; GROUPS];
@@ -413,9 +445,15 @@ impl Network {
                 means[g] /= counts[g] as f64;
             }
         }
+        let mut group_scores = means;
+        if c.balanced_attention {
+            for (g, score) in group_scores.iter_mut().enumerate() {
+                *score = (*score - self.group_fatigue[g]).max(0.0);
+            }
+        }
         let mut group_winner = None;
         for g in 0..GROUPS {
-            if means[g] > group_winner.map_or(0.0, |j| means[j]) {
+            if group_scores[g] > group_winner.map_or(0.0, |j| group_scores[j]) {
                 group_winner = Some(g);
             }
         }
@@ -560,12 +598,18 @@ impl Network {
                 })
             .min(1.0);
         }
+        if c.balanced_attention {
+            for (g, f) in self.group_fatigue.iter_mut().enumerate() {
+                *f = (*f * 0.85 + if group_winner == Some(g) { 0.35 } else { 0.0 }).min(1.0);
+            }
+        }
         self.tick = tick;
         Ok(Transition {
             tick,
             preliminary,
             activity,
             group_means: means,
+            group_scores: c.balanced_attention.then_some(group_scores),
             local_winners: local,
             group_winner,
             selected,
@@ -693,6 +737,56 @@ mod tests {
         assert_eq!(t.transition.action, Some(Action::Eat));
         assert_eq!(t.outcome.effect, Effect::Ate(120));
     }
+    #[test]
+    fn all_motor_effectors_move_and_drink_when_selected() {
+        for (action, expected) in [
+            (Action::North, Position { x: 1, y: 0 }),
+            (Action::East, Position { x: 2, y: 1 }),
+            (Action::South, Position { x: 1, y: 2 }),
+            (Action::West, Position { x: 0, y: 1 }),
+            (Action::Drink, Position { x: 1, y: 1 }),
+        ] {
+            let mut tiles = vec![Tile::Empty; 9];
+            tiles[4] = Tile::Water;
+            let w = World::new(
+                3,
+                3,
+                tiles,
+                Position { x: 1, y: 1 },
+                Vitals {
+                    hydration: 300,
+                    ..Vitals::FULL
+                },
+            )
+            .unwrap();
+            let nodes = vec![Node {
+                role: Role::Effector(action),
+                activity: 0.9,
+                fatigue: 0.0,
+            }];
+            let n = Network::new(
+                nodes,
+                vec![Edge {
+                    from: 0,
+                    to: 0,
+                    weight: 1.0,
+                }],
+                quiet(),
+                0,
+            )
+            .unwrap();
+            let mut a = Agent::new(n, w);
+            let t = a.advance().unwrap();
+            assert_eq!(t.transition.action, Some(action));
+            assert_eq!(a.world().position(), expected);
+            if action == Action::Drink {
+                assert_eq!(t.outcome.effect, Effect::Drank(150));
+            } else {
+                assert_eq!(t.outcome.effect, Effect::Moved);
+            }
+        }
+    }
+
     #[test]
     fn motivated_effector_receives_signal_on_following_tick() {
         let nodes = vec![

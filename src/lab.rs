@@ -500,6 +500,24 @@ impl Lab {
                 self.dirty = true;
                 self.save()?;
             }
+            Command::Attention { balanced } => {
+                if self.running {
+                    return Err("Сначала пауза".into());
+                }
+                self.save()?;
+                let mut c = self.saved.agent.network().config();
+                c.balanced_attention = balanced;
+                self.saved
+                    .agent
+                    .set_config(c)
+                    .map_err(|e| format!("{e:?}"))?;
+                self.event(format!(
+                    "Вмешательство: режим СУТ = {}",
+                    if balanced { "C1" } else { "C0" }
+                ));
+                self.dirty = true;
+                self.save()?;
+            }
             Command::Offspring { penalize } => self.offspring(penalize)?,
             Command::Shutdown => {
                 self.running = false;
@@ -517,7 +535,7 @@ impl Lab {
             "nodes":n.nodes(),"edges":n.edges(),"learning":n.config().plasticity,"last":self.saved.last,
             "dimensions":w.dimensions(),"tiles":w.tiles(),"position":w.position(),"vitals":w.vitals(),
             "history":self.saved.history,"events":self.saved.events,"dirty":self.dirty,
-            "generation":self.saved.generation,"parent":self.saved.parent,"death_causes":death_context(&self.saved).iter().map(|(s,_)|*s).collect::<Vec<_>>()})
+            "balanced_attention":n.config().balanced_attention,"generation":self.saved.generation,"parent":self.saved.parent,"death_causes":death_context(&self.saved).iter().map(|(s,_)|*s).collect::<Vec<_>>()})
     }
 }
 #[derive(Debug, Deserialize)]
@@ -530,6 +548,7 @@ pub enum Command {
     Save,
     Learning { enabled: bool },
     Tile { x: usize, y: usize, tile: Tile },
+    Attention { balanced: bool },
     Offspring { penalize: bool },
     Shutdown,
 }
@@ -641,6 +660,100 @@ mod tests {
                 .all(|n| n.activity == 0.0 && n.fatigue == 0.0)
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn compare_attention_variants() {
+        for balanced in [false, true] {
+            let mut s = initial(42).unwrap();
+            let mut config = s.agent.network().config();
+            config.balanced_attention = balanced;
+            s.agent.set_config(config).unwrap();
+            let mut actions = [0usize; 8];
+            let mut winners = [0usize; 4];
+            let mut drinks = 0;
+            for _ in 0..400 {
+                if !s.agent.world().vitals().alive() {
+                    break;
+                }
+                let t = s.agent.advance().unwrap();
+                actions[t.outcome.action.index()] += 1;
+                if let Some(g) = t.transition.group_winner {
+                    winners[g] += 1;
+                }
+                if matches!(t.outcome.effect,crate::world::Effect::Drank(n) if n>0) {
+                    drinks += 1;
+                }
+            }
+            println!(
+                "balanced={balanced} tick={} vitals={:?} pos={:?} actions={actions:?} winners={winners:?} drinks={drinks}",
+                s.agent.network().tick(),
+                s.agent.world().vitals(),
+                s.agent.world().position()
+            );
+            if balanced {
+                assert!(winners[3] > 0);
+            }
+        }
+    }
+    #[test]
+    fn balanced_attention_snapshot_replays_and_legacy_defaults() {
+        let mut s = initial(42).unwrap();
+        let mut c = s.agent.network().config();
+        c.balanced_attention = true;
+        s.agent.set_config(c).unwrap();
+        for _ in 0..15 {
+            s.agent.advance().unwrap();
+        }
+        let bytes = serde_json::to_vec(&s).unwrap();
+        let mut b: Saved = serde_json::from_slice(&bytes).unwrap();
+        for _ in 0..20 {
+            assert_eq!(s.agent.advance(), b.agent.advance());
+        }
+        assert_eq!(s, b);
+        let mut old = serde_json::to_value(initial(42).unwrap()).unwrap();
+        old["agent"]["network"]
+            .as_object_mut()
+            .unwrap()
+            .remove("group_fatigue");
+        old["agent"]["network"]["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("balanced_attention");
+        let restored: Saved = serde_json::from_value(old).unwrap();
+        assert!(!restored.agent.network().config().balanced_attention);
+    }
+
+    #[test]
+    fn water_underfoot_diagnostic() {
+        for balanced in [false, true] {
+            let mut s = initial(42).unwrap();
+            let mut config = s.agent.network().config();
+            config.balanced_attention = balanced;
+            s.agent.set_config(config).unwrap();
+            s.agent
+                .set_tile(Position { x: 12, y: 12 }, Tile::Water)
+                .unwrap();
+            let mut drinks = 0;
+            let mut moves = 0;
+            for _ in 0..400 {
+                if !s.agent.world().vitals().alive() {
+                    break;
+                }
+                let t = s.agent.advance().unwrap();
+                if matches!(t.outcome.effect,crate::world::Effect::Drank(n) if n>0) {
+                    drinks += 1;
+                }
+                if t.outcome.effect == crate::world::Effect::Moved {
+                    moves += 1;
+                }
+            }
+            println!(
+                "water underfoot balanced={balanced} tick={} vitals={:?} pos={:?} drinks={drinks} moves={moves}",
+                s.agent.network().tick(),
+                s.agent.world().vitals(),
+                s.agent.world().position()
+            );
+        }
     }
     #[test]
     fn snapshot_replays_c0() {

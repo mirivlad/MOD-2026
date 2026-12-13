@@ -43,9 +43,9 @@ function growthChart(){const c=$("growthChart"),ctx=c.getContext("2d"),w=c.width
  d.forEach((v,i)=>{const x=8+(v.tick-t0)/Math.max(1,t1-t0)*(w-16),y=18+(1-v[k]/max)*(h-28);if(i)ctx.lineTo(x,y);else ctx.moveTo(x,y);});ctx.stroke();ctx.fillStyle=color;ctx.font="11px system-ui";ctx.fillText(k==="edges"?"Связи: "+max:"Ассоциации: "+max,k==="edges"?w/2:8,12);}
 }
 function render(s){state=s;$("tick").textContent=s.tick.toLocaleString("ru-RU");$("active").textContent=s.nodes.filter(n=>n.activity>.01).length;$("growth").textContent=s.nodes.filter(n=>role(n)==="Association").length+" / "+s.nodes.filter(n=>role(n)==="Reserve").length;$("edges").textContent=s.edges.length;$("state").textContent=s.running?"● Выполняется":s.vitals.health?"Ⅱ Пауза":"Агент погиб";$("position").textContent="Клетка "+s.position.x+", "+s.position.y;
- $("saved").textContent=s.status+(s.dirty?" · есть несохранённые изменения":"");$("learning").checked=s.learning;$("learning").disabled=s.running;document.querySelector('[data-cmd="step"]').disabled=s.running||!s.vitals.health;document.querySelector('[data-cmd="run"]').disabled=s.running||!s.vitals.health;$("tile").disabled=s.running;
+ $("saved").textContent=s.status+(s.dirty?" · есть несохранённые изменения":"");$("balanced").checked=!!s.balanced_attention;$("balanced").disabled=s.running;$("learning").checked=s.learning;$("learning").disabled=s.running;document.querySelector('[data-cmd="step"]').disabled=s.running||!s.vitals.health;document.querySelector('[data-cmd="run"]').disabled=s.running||!s.vitals.health;$("tile").disabled=s.running;
  const v=$("vitals");v.replaceChildren();for(const [k,label,color] of [["energy","Энергия","#93d77c"],["hydration","Вода","#5bb7ef"],["stamina","Выносливость","#aab8c5"],["health","Здоровье","#f18a86"]])bar(v,label,s.vitals[k]/1000,color);
- const g=$("groups");g.replaceChildren();for(let i=0;i<4;i++)bar(g,groups[i],s.last?.transition.group_means[i]||0,palette[i]);
+ const g=$("groups");g.replaceChildren();for(let i=0;i<4;i++)bar(g,groups[i],(s.last?.transition.group_scores??s.last?.transition.group_means)?.[i]||0,palette[i]);
  const t=s.last?.transition;$("decision").textContent=t?"Выбор: "+(t.selected==null?"нет":name(s.nodes[t.selected],t.selected))+" · действие: "+(actionNames[s.last.outcome.action]||"—")+" · "+JSON.stringify(s.last.outcome.effect):"Ожидание первого такта";
  const events=$("events"),log=[...s.events].reverse().join("\n");if(events.value!==log&&document.activeElement!==events)events.value=log;
  $("generation").textContent="Поколение "+(s.generation??0);
@@ -60,6 +60,7 @@ document.querySelectorAll("[data-cmd]").forEach(b=>b.onclick=()=>cmd({cmd:b.data
 $("copyEvents").onclick=async()=>{if(!state)return;const log=[...state.events].reverse().join("\n");try{await navigator.clipboard.writeText(log);$("message").textContent="Журнал скопирован";}catch(e){const box=$("events");box.value=log;box.focus();box.select();$("message").textContent="Журнал выделен — нажми Ctrl+C";}};
 $("offspring").onclick=()=>{if(state&&!state.vitals.health&&confirm("Сохранить родителя в архиве и создать нового агента с унаследованной сетью?"))cmd({cmd:"offspring",penalize:$("penalize").checked});};
 $("speedApply").onclick=()=>cmd({cmd:"speed",value:Number($("speed").value)});
+$("balanced").onchange=()=>cmd({cmd:"attention",balanced:$("balanced").checked});
 $("learning").onchange=()=>cmd({cmd:"learning",enabled:$("learning").checked});
 $("node").oninput=()=>{if(state)graph();};$("reserve").onchange=()=>{if(state)graph();};
 $("graph").onclick=e=>{if(!state)return;const c=$("graph"),r=c.getBoundingClientRect(),x=(e.clientX-r.left)*c.width/r.width,y=(e.clientY-r.top)*c.height/r.height;let best=-1,dist=100;points.forEach((p,i)=>{if(!p)return;const d=(p.x-x)**2+(p.y-y)**2;if(d<dist){dist=d;best=i;}});if(best>=0){$("node").value=best;graph();}};
