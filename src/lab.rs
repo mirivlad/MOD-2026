@@ -367,6 +367,47 @@ mod tests {
         assert_eq!(s.agent.network().nodes().len(), 400);
     }
     #[test]
+    fn fresh_lab_and_terminal_state_are_consistent() {
+        let dir = std::env::temp_dir().join(format!(
+            "mod2026-lifecycle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut lab = Lab::open(&dir).unwrap();
+        assert_eq!(lab.state()["tick"], 0);
+        assert_eq!(lab.state()["vitals"]["health"], 1000);
+        assert_eq!(lab.state()["running"], false);
+        lab.command(Command::Run).unwrap();
+        for _ in 0..400 {
+            if !lab.running() {
+                break;
+            }
+            lab.step().unwrap();
+        }
+        let terminal = lab.state();
+        println!(
+            "tick={} vitals={} position={} running={} edges={}",
+            terminal["tick"],
+            terminal["vitals"],
+            terminal["position"],
+            terminal["running"],
+            terminal["edges"].as_array().unwrap().len()
+        );
+        assert_eq!(terminal["vitals"]["health"], 0);
+        assert_eq!(terminal["running"], false);
+        assert!(lab.step().is_err());
+        assert!(lab.command(Command::Run).is_err());
+        assert_eq!(lab.state()["tick"], terminal["tick"]);
+        let restored = Lab::open(&dir).unwrap();
+        assert_eq!(restored.state()["tick"], terminal["tick"]);
+        assert_eq!(restored.state()["vitals"], terminal["vitals"]);
+        assert!(!restored.running());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn snapshot_replays_c0() {
         let mut a = initial(42).unwrap();
         for _ in 0..12 {
