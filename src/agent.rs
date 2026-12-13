@@ -1,10 +1,10 @@
 //! H2: experimental local perception, M-network and an online SARSA readout.
 //! No historical claims; no hand-coded action policy or external capabilities.
 use crate::learning::{Learning, Network, Report};
-use crate::world::{Action, Observation, Outcome, Tile, Vitals, World};
+use crate::world::{Action, Observation, Outcome, World};
 use crate::{Error, Params, step, unit};
 
-pub const SENSORS: usize = 30;
+pub use crate::world::{SENSORS, encode};
 const ACTIONS: usize = Action::ALL.len();
 const WEIGHT_LIMIT: f64 = 10.0;
 
@@ -123,35 +123,6 @@ pub struct Tick {
     pub previous_td_error: Option<f64>,
     pub terminal_td_error: Option<f64>,
     pub total_reward: f64,
-}
-
-/// Fixed receptor semantics. The network never receives position, global map,
-/// or a precomputed path. Each cell has five categorical inputs.
-pub fn encode(obs: Observation) -> [f64; SENSORS] {
-    let mut result = [0.0; SENSORS];
-    for (i, tile) in obs.local.into_iter().enumerate() {
-        let kind = match tile {
-            Tile::Empty => 0,
-            Tile::Wall => 1,
-            Tile::Food(_) => 2,
-            Tile::Water => 3,
-            Tile::Hazard => 4,
-        };
-        result[i * 5 + kind] = 1.0;
-    }
-    for (i, v) in [
-        obs.vitals.energy,
-        obs.vitals.hydration,
-        obs.vitals.stamina,
-        obs.vitals.health,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        result[25 + i] = 1.0 - f64::from(v) / f64::from(Vitals::MAX);
-    }
-    result[29] = 1.0; // bias receptor
-    result
 }
 
 fn features(sensors: &[f64; SENSORS], activity: &[f64]) -> Vec<f64> {
@@ -332,7 +303,7 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::{Effect, Position};
+    use crate::world::{Effect, Position, Tile, Vitals};
     fn world() -> World {
         World::new(
             3,

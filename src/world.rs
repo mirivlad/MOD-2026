@@ -305,6 +305,37 @@ impl World {
     }
 }
 
+pub const SENSORS: usize = 30;
+
+/// Fixed receptor semantics. The network never receives position, global map,
+/// or a precomputed path. Each cell has five categorical inputs.
+pub fn encode(obs: Observation) -> [f64; SENSORS] {
+    let mut result = [0.0; SENSORS];
+    for (i, tile) in obs.local.into_iter().enumerate() {
+        let kind = match tile {
+            Tile::Empty => 0,
+            Tile::Wall => 1,
+            Tile::Food(_) => 2,
+            Tile::Water => 3,
+            Tile::Hazard => 4,
+        };
+        result[i * 5 + kind] = 1.0;
+    }
+    for (i, v) in [
+        obs.vitals.energy,
+        obs.vitals.hydration,
+        obs.vitals.stamina,
+        obs.vitals.health,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        result[25 + i] = 1.0 - f64::from(v) / f64::from(Vitals::MAX);
+    }
+    result[29] = 1.0; // bias receptor
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
