@@ -123,6 +123,20 @@ impl Statistics {
         self.visits[t.outcome.position.y * 24 + t.outcome.position.x] += 1;
     }
 }
+const TRACE_LIMIT: usize = 256;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Decision {
+    tick: u64,
+    selected: Option<usize>,
+    intention: Option<Action>,
+    action: Action,
+    effect: Effect,
+    before: Vitals,
+    after: Vitals,
+    position: Position,
+    #[serde(default)]
+    hazard: bool,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Saved {
     agent: classic::Agent,
@@ -145,6 +159,8 @@ struct Saved {
     experiment: u64,
     #[serde(default)]
     initial_topology: Option<InitialTopology>,
+    #[serde(default)]
+    decisions: VecDeque<Decision>,
 }
 fn default_penalty() -> bool {
     true
@@ -171,6 +187,19 @@ impl Saved {
                     || s.from_tick > tick
                     || s.attempts.iter().zip(s.successes).any(|(a, b)| b > *a)
             })
+            || self.decisions.len() > TRACE_LIMIT
+            || self.decisions.iter().any(|d| {
+                d.tick == 0
+                    || d.tick > tick
+                    || d.selected.is_some_and(|id| id >= n)
+                    || d.position.x >= 24
+                    || d.position.y >= 24
+            })
+            || self
+                .decisions
+                .iter()
+                .zip(self.decisions.iter().skip(1))
+                .any(|(a, b)| a.tick >= b.tick)
             || self.history.len() > 300
             || self.events.len() > 100
             || self.last.as_ref().is_some_and(|t| {
@@ -306,6 +335,7 @@ fn initial_with_topology(topology: InitialTopology, seed: u64) -> Result<Saved, 
         renewable: false,
         experiment: 0,
         initial_topology: Some(topology),
+        decisions: VecDeque::new(),
     })
 }
 fn disk_usage(dir: &Path) -> Result<u64, String> {
@@ -367,6 +397,128 @@ fn death_context(s: &Saved) -> Vec<(&'static str, Role)> {
         }
     }
     causes
+}
+fn death_penalties(
+    saved: &Saved,
+    network: &mut classic::Network,
+    contexts: &[(&str, Role)],
+) -> Vec<String> {
+    use std::collections::BTreeMap;
+    let mut notes = Vec::new();
+    if contexts.is_empty() {
+        return vec!["Штраф не применён: фактор гибели не установлен".into()];
+    }
+    let retrospective = network.config().outcome_learning || network.config().planning;
+    let roles: Vec<_> = network.nodes().iter().map(|n| n.role).collect();
+    let is_wait_target = |n: usize| {
+        roles
+            .get(n)
+            .is_some_and(|r| matches!(r, Role::Association | Role::Effector(Action::Wait)))
+    };
+    let last = saved.last.as_ref().and_then(|t| {
+        t.transition
+            .selected
+            .filter(|&id| t.outcome.action == Action::Wait && is_wait_target(id))
+    });
+    let mut changed = 0usize;
+    for &(cause, role) in contexts {
+        let Some(from) = network.nodes().iter().position(|n| n.role == role) else {
+            notes.push(format!("{cause}: нет модели причины"));
+            continue;
+        };
+        let mut counts = BTreeMap::<usize, (usize, u64)>::new();
+        if retrospective {
+            for d in &saved.decisions {
+                // Only stalled cognitive/Wait winners during the relevant deficit;
+                // do not penalize food/drink/motion merely because death followed.
+                let critical = match role {
+                    Role::Motivation(Need::Water) => d.before.hydration <= 250,
+                    Role::Motivation(Need::Energy) => d.before.energy <= 250,
+                    _ => d.hazard && d.after.health < d.before.health,
+                };
+                if critical
+                    && d.effect == Effect::Waited
+                    && let Some(to) = d.selected.filter(|&id| is_wait_target(id))
+                {
+                    let entry = counts.entry(to).or_default();
+                    entry.0 += 1;
+                    entry.1 = d.tick;
+                }
+            }
+        }
+        let mut ranked: Vec<_> = counts.into_iter().collect();
+        ranked.sort_by(|(ai, a), (bi, b)| b.cmp(a).then_with(|| ai.cmp(bi)));
+        ranked.truncate(3);
+        if ranked.is_empty()
+            && let Some(to) = last
+        {
+            ranked.push((to, (0, saved.agent.network().tick())));
+        }
+        if ranked.is_empty() {
+            let detail = match saved.last.as_ref() {
+                None => "нет отчёта последнего такта".into(),
+                Some(t) => match t.transition.selected {
+                    None => "СУТ не выбрала узел".into(),
+                    Some(id) => format!(
+                        "последний узел #{id} ({:?}), результат {:?}",
+                        network.nodes().get(id).map(|n| n.role),
+                        t.outcome.effect
+                    ),
+                },
+            };
+            notes.push(format!(
+                "{cause}: нет подходящих непродуктивных решений в доступной истории; {detail}"
+            ));
+            continue;
+        }
+        for (to, (count, tick)) in ranked {
+            if from == to {
+                notes.push(format!("{cause}: источник и цель совпадают"));
+                continue;
+            }
+            let suffix = if count > 0 {
+                format!("; {count} тактов ожидания, последний {tick}")
+            } else {
+                "; только последний такт".into()
+            };
+            let exists = network.edges().iter().any(|e| e.from == from && e.to == to);
+            let result = network.death_penalty(from, to);
+            match result {
+                Some((old, new)) if old != new => {
+                    changed += 1;
+                    notes.push(format!(
+                        "{cause}: #{from} → #{to}: {old:.3} → {new:.3}{suffix}"
+                    ));
+                }
+                _ => {
+                    let reason = if result.is_some() {
+                        "вес уже на нижнем пределе"
+                    } else if !exists && network.edges().len() >= network.config().max_edges {
+                        "нет свободных связей"
+                    } else {
+                        "неподходящая связь"
+                    };
+                    let n = if retrospective {
+                        network.attenuate_winner(to)
+                    } else {
+                        0
+                    };
+                    if n > 0 {
+                        changed += n;
+                        notes.push(format!("{cause}: #{from} → #{to}: {reason}; ослаблено положительных входов {n}{suffix}"));
+                    } else {
+                        notes.push(format!("{cause}: #{from} → #{to}: {reason}; дополнительных изменений нет{suffix}"));
+                    }
+                }
+            }
+        }
+    }
+    if changed == 0 {
+        notes.insert(0, "Штраф не применён: веса не изменились".into());
+    } else if retrospective {
+        notes.push("Ретроспективная эвристика, не доказанная причина гибели".into());
+    }
+    notes
 }
 impl Lab {
     pub fn open(dir: &Path) -> Result<Self, String> {
@@ -440,6 +592,29 @@ impl Lab {
             .advance_with_recovery(self.saved.renewable)
             .map_err(|e| format!("{e:?}"))?;
         stats.record(&t);
+        if self.saved.decisions.len() >= TRACE_LIMIT {
+            self.saved.decisions.pop_front();
+        }
+        self.saved.decisions.push_back(Decision {
+            tick: t.transition.tick,
+            selected: t.transition.selected,
+            intention: if self.saved.agent.network().config().planning {
+                self.saved
+                    .agent
+                    .planner()
+                    .and_then(|p| p.plan.as_ref().map(|plan| plan.intention))
+            } else {
+                None
+            },
+            action: t.outcome.action,
+            effect: t.outcome.effect,
+            before: t.outcome.before,
+            after: t.outcome.after,
+            position: t.outcome.position,
+            hazard: self.saved.agent.world().tiles()
+                [t.outcome.position.y * 24 + t.outcome.position.x]
+                == Tile::Hazard,
+        });
         if self.saved.renewable && t.transition.tick % 10 == 0 && t.outcome.after.alive() {
             for (x, y) in FOOD_SITES {
                 let p = Position { x, y };
@@ -572,64 +747,11 @@ impl Lab {
         let mut network = self.saved.agent.network().offspring(
             u64::from(self.saved.initial_topology.map_or(42, |t| t.seed)).wrapping_add(generation),
         );
-        let mut penalty = Vec::new();
-        if penalize {
-            if let Some(t) = &self.saved.last
-                && let Some(to) = t.transition.selected
-                && network.nodes().get(to).is_some_and(|n| {
-                    matches!(n.role, Role::Association | Role::Effector(Action::Wait))
-                })
-                && t.outcome.action == Action::Wait
-            {
-                for (cause, role) in &contexts {
-                    if let Some(from) = network.nodes().iter().position(|n| n.role == *role)
-                        && let Some((old, new)) = network.death_penalty(from, to)
-                    {
-                        if old != new {
-                            penalty.push(format!("{cause}: #{from} → #{to}: {old:.3} → {new:.3}"));
-                        } else if !network.config().outcome_learning {
-                            penalty.push(format!(
-                                "{cause}: #{from} → #{to}: достигнут предел {old:.3}"
-                            ));
-                        }
-                    }
-                }
-            }
-            if penalty.is_empty()
-                && network.config().outcome_learning
-                && let Some(to) = self
-                    .saved
-                    .last
-                    .as_ref()
-                    .filter(|t| {
-                        matches!(
-                            t.outcome.effect,
-                            Effect::Waited
-                                | Effect::Blocked
-                                | Effect::Unavailable
-                                | Effect::Ate(0)
-                                | Effect::Drank(0)
-                        )
-                    })
-                    .and_then(|t| t.transition.selected)
-                && network
-                    .nodes()
-                    .get(to)
-                    .is_some_and(|n| matches!(n.role, Role::Association | Role::Effector(_)))
-            {
-                let changed = network.attenuate_winner(to);
-                if changed > 0 {
-                    penalty.push(format!("Последний узел #{to}: ослаблено возбуждающих входов {changed} (эвристика, не установленная причина смерти)"));
-                }
-            }
-            if penalty.is_empty() {
-                penalty.push(
-                    "Штраф не применён: нет подходящей связи/атрибуции или исчерпан бюджет".into(),
-                );
-            }
+        let penalty = if penalize {
+            death_penalties(&self.saved, &mut network, &contexts)
         } else {
-            penalty.push("Контрольный потомок: без штрафа".into());
-        }
+            vec!["Контрольный потомок: без штрафа".into()]
+        };
         child.agent = classic::Agent::new(network, child.agent.world().clone());
         child.generation = generation;
         child.experiment = self.saved.experiment;
@@ -734,6 +856,7 @@ impl Lab {
         let mut c = fresh.agent.network().config();
         c.balanced_attention = self.saved.agent.network().config().balanced_attention;
         c.outcome_learning = self.saved.agent.network().config().outcome_learning;
+        c.planning = self.saved.agent.network().config().planning;
         c.plasticity = self.saved.agent.network().config().plasticity;
         fresh.agent.set_config(c).map_err(|e| format!("{e:?}"))?;
         fresh.auto_offspring = self.saved.auto_offspring;
@@ -867,6 +990,21 @@ impl Lab {
                 self.event(format!(
                     "Вмешательство: обучение на последствиях C2 = {enabled}"
                 ));
+                self.dirty = true;
+                self.save()?;
+            }
+            Command::Planning { enabled } => {
+                if self.running {
+                    return Err("Сначала пауза".into());
+                }
+                self.save()?;
+                let mut c = self.saved.agent.network().config();
+                c.planning = enabled;
+                self.saved
+                    .agent
+                    .set_config(c)
+                    .map_err(|e| format!("{e:?}"))?;
+                self.event(format!("Вмешательство: планировщик P0 = {enabled}"));
                 self.dirty = true;
                 self.save()?;
             }
@@ -1034,7 +1172,7 @@ fn state_json(
         "nodes":n.nodes(),"edges":n.edges(),"learning":n.config().plasticity,"last":saved.last,
         "dimensions":w.dimensions(),"tiles":w.tiles(),"position":w.position(),"vitals":w.vitals(),
         "history":saved.history,"events":saved.events,"dirty":dirty,
-        "balanced_attention":n.config().balanced_attention,"outcome_learning":n.config().outcome_learning,"generation":saved.generation,"parent":saved.parent,
+        "balanced_attention":n.config().balanced_attention,"outcome_learning":n.config().outcome_learning,"planning":n.config().planning,"planner":a.planner(),"decisions":saved.decisions,"generation":saved.generation,"parent":saved.parent,
         "death_causes":death_context(saved).iter().map(|(s,_)|*s).collect::<Vec<_>>(),
         "stats":saved.stats,"auto_offspring":saved.auto_offspring,"auto_penalty":saved.auto_penalty,
         "renewable":saved.renewable,"archived":archived,"experiment":saved.experiment,"initial_topology":saved.initial_topology,
@@ -1065,6 +1203,9 @@ pub enum Command {
     OutcomeLearning {
         enabled: bool,
     },
+    Planning {
+        enabled: bool,
+    },
     AutoOffspring {
         enabled: bool,
         penalize: bool,
@@ -1092,6 +1233,112 @@ pub enum Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn planner_diagnostic() {
+        let root = std::env::temp_dir().join(format!(
+            "mod2026-planner-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for seed in [42, 43, 44] {
+            for planning in [false, true] {
+                let dir = root.join(format!("{seed}-{planning}"));
+                let mut lab = Lab::open(&dir).unwrap();
+                lab.saved = initial(seed).unwrap();
+                lab.saved.renewable = true;
+                let mut c = lab.saved.agent.network().config();
+                c.balanced_attention = true;
+                c.outcome_learning = true;
+                c.planning = planning;
+                lab.saved.agent.set_config(c).unwrap();
+                for _ in 0..1200 {
+                    if !lab.saved.agent.world().vitals().alive() {
+                        break;
+                    }
+                    lab.step().unwrap();
+                }
+                let s = &lab.saved;
+                let stats = s.stats.as_ref().unwrap();
+                let p = s.agent.planner();
+                println!(
+                    "P0={planning} seed {seed}: age={} moves={} food={} water={} matched={} deferred={} failed={} vitals={:?}",
+                    s.agent.network().tick(),
+                    stats.moves,
+                    stats.food,
+                    stats.water,
+                    p.map_or(0, |p| p.matched),
+                    p.map_or(0, |p| p.deferred),
+                    p.map_or(0, |p| p.failed),
+                    s.agent.world().vitals()
+                );
+                if planning {
+                    assert_eq!(s.agent.network().tick(), 1200);
+                    assert!(s.agent.world().vitals().alive());
+                    assert!(stats.moves > 0 && stats.water > 0 && stats.food > 0);
+                }
+                s.validate().unwrap();
+                assert!(s.decisions.len() <= TRACE_LIMIT);
+                let mut b: Saved = serde_json::from_slice(&serde_json::to_vec(s).unwrap()).unwrap();
+                assert_eq!(*s, b);
+                if s.agent.world().vitals().alive() {
+                    let mut a = s.agent.clone();
+                    assert_eq!(a.advance(), b.agent.advance());
+                }
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn retrospective_uses_history_when_last_winner_is_receptor() {
+        let mut s = initial(42).unwrap();
+        let mut c = s.agent.network().config();
+        c.outcome_learning = true;
+        s.agent.set_config(c).unwrap();
+        let t = s.agent.advance().unwrap();
+        assert!(
+            t.transition
+                .selected
+                .is_some_and(|id| matches!(s.agent.network().nodes()[id].role, Role::Receptor(_)))
+        );
+        s.last = Some(t);
+        let mut n = s.agent.network().offspring(43);
+        // Existing Wait effector, critical dehydration. Last decision is a receptor.
+        s.decisions.push_back(Decision {
+            tick: 1,
+            selected: Some(30),
+            intention: None,
+            action: Action::Wait,
+            effect: Effect::Waited,
+            before: Vitals {
+                hydration: 100,
+                ..Vitals::FULL
+            },
+            after: Vitals {
+                hydration: 97,
+                ..Vitals::FULL
+            },
+            position: Position { x: 12, y: 12 },
+            hazard: false,
+        });
+        let notes = death_penalties(
+            &s,
+            &mut n,
+            &[("Обезвоживание", Role::Motivation(Need::Water))],
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|s| s.contains("→ #30") && s.contains("1 тактов ожидания"))
+        );
+        assert!(
+            n.edges()
+                .iter()
+                .any(|e| e.from == 27 && e.to == 30 && e.weight < 0.0)
+        );
+    }
     #[test]
     fn initial_topology_is_seeded_connected_and_bounded() {
         let topology = InitialTopology {

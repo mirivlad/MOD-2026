@@ -128,4 +128,27 @@ with tempfile.TemporaryDirectory() as directory:
         assert p.wait(timeout=10) == 0
     finally:
         stop(p)
+with tempfile.TemporaryDirectory() as directory:
+    p, state = start(sys.argv[1], directory)
+    try:
+        assert not state["planning"] and state["planner"] is None
+        enabled = command({"cmd": "planning", "enabled": True})
+        assert enabled["planning"] and all(t is None for t in enabled["planner"]["memory"])
+        stepped = command({"cmd": "step"})
+        assert stepped["planner"]["plan"]["intention"] == "East"
+        assert sum(t is not None for t in stepped["planner"]["memory"]) == 5
+        assert stepped["decisions"][-1]["intention"] == "East"
+        saved = command({"cmd": "shutdown"})
+        assert p.wait(timeout=10) == 0
+    finally:
+        stop(p)
+    p, restored = start(sys.argv[1], directory)
+    try:
+        assert restored["planner"] == saved["planner"]
+        assert restored["decisions"] == saved["decisions"]
+        assert restored["planning"] and not restored["running"]
+        command({"cmd": "shutdown"})
+        assert p.wait(timeout=10) == 0
+    finally:
+        stop(p)
 print("HTTP smoke test passed")

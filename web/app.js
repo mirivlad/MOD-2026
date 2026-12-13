@@ -45,6 +45,33 @@ function growthChart(){const c=$("growthChart"),ctx=c.getContext("2d"),w=c.width
  const max=Math.max(1,...d.map(v=>v[k]));ctx.strokeStyle=color;ctx.lineWidth=1.6;ctx.beginPath();
  d.forEach((v,i)=>{const x=8+(v.tick-t0)/Math.max(1,t1-t0)*(w-16),y=18+(1-v[k]/max)*(h-28);if(i)ctx.lineTo(x,y);else ctx.moveTo(x,y);});ctx.stroke();ctx.fillStyle=color;ctx.font="11px system-ui";ctx.fillText(k==="edges"?"Связи: "+max:"Ассоциации: "+max,k==="edges"?w/2:8,12);}
 }
+function renderPlanner(s){
+ const p=s.planner,c=$("memoryMap"),ctx=c.getContext("2d"),[w,h]=s.dimensions,cell=c.width/w;
+ $("planning").checked=!!s.planning;$("planning").disabled=s.running||readOnly;
+ ctx.fillStyle="#101b23";ctx.fillRect(0,0,c.width,c.height);
+ $("planInfo").textContent=s.planning?"P0 включён. Ожидание плана.":(p?"P0 выключен. Показана сохранённая память.":"P0 выключен. Пространственная память не собиралась.");
+ $("planStats").textContent="";$("planForecast").textContent="";
+ if(p){
+  const colors={Empty:"#354b57",Wall:"#637584",Food:"#90c96d",Water:"#3479a4",Hazard:"#a34f53"};
+  p.memory.forEach((t,i)=>{if(t==null)return;const k=typeof t==="object"?"Food":t;ctx.fillStyle=colors[k]||"#354b57";ctx.fillRect((i%w)*cell+1,Math.floor(i/w)*cell+1,cell-2,cell-2);});
+  const plan=p.plan;
+  if(plan){
+   const goalNames={Food:"пища",Water:"вода",Rest:"отдых",Explore:"разведка"};
+   $("planInfo").textContent=(s.planning?"":"Сохранённый план · ")+ "Потребность: "+(goalNames[p.goal]||"—")+" · подцель: "+goalNames[plan.goal]+" ("+plan.target.x+", "+plan.target.y+") · намерение: "+actionNames[plan.intention]+" · шагов: "+plan.estimated_steps;
+   ctx.strokeStyle="#f0b968";ctx.lineWidth=3;ctx.beginPath();
+   plan.route.forEach((q,i)=>{const x=(q.x+.5)*cell,y=(q.y+.5)*cell;if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();
+   ctx.strokeRect(plan.target.x*cell+3,plan.target.y*cell+3,cell-6,cell-6);
+   $("planForecast").textContent="Оценка на момент построения плана: при движении без задержек энергия "+plan.predicted_energy+", вода "+plan.predicted_water+" из 1000. План последнего такта, не прогноз гарантированного результата.";
+  }
+  $("planStats").textContent="Известно клеток: "+p.memory.filter(t=>t!==null).length+" / "+(w*h)+" · исполнено намерений: "+p.matched+" · не выбрано СУТ: "+p.deferred+" · неудачно: "+p.failed;
+ }
+ const pos=s.position;ctx.fillStyle="#e1faff";ctx.beginPath();ctx.arc((pos.x+.5)*cell,(pos.y+.5)*cell,cell*.25,0,Math.PI*2);ctx.fill();
+ const trace=s.decisions||[],box=$("decisionTrace");box.replaceChildren();
+ $("decisionCoverage").textContent=trace.length?"Сохранено "+trace.length+" последних тактов (с "+trace[0].tick+"). Показано 30.":"История решений ещё не собиралась.";
+ for(const d of trace.slice(-30).reverse()){
+  const line=document.createElement("div");line.className="decisionRow";line.textContent=d.tick+" · "+(d.selected==null?"нет победителя":"#"+d.selected)+" · "+(d.intention?"план: "+actionNames[d.intention]+" → ":"")+actionNames[d.action]+" · "+JSON.stringify(d.effect)+" · ("+d.position.x+", "+d.position.y+")";box.append(line);
+ }
+}
 function renderStats(s){
  const t=s.stats,body=$("actions");body.replaceChildren();
  $("statCoverage").textContent=t?"Учёт с такта "+t.from_tick+" · наблюдалось "+(s.tick-t.from_tick)+" тактов":"Для этого сохранения статистика действий не собиралась";
@@ -94,7 +121,7 @@ function render(s){state=s;$("tick").textContent=s.tick.toLocaleString("ru-RU");
  $("offspring").disabled=s.running||s.vitals.health>0;
  $("autoOffspring").checked=!!s.auto_offspring;$("penalize").checked=s.auto_penalty!==false;$("renewable").checked=!!s.renewable;$("renewable").disabled=s.running;
  if(readOnly){$("state").textContent="Архив · только чтение";$("liveLink").hidden=false;document.querySelector("nav").hidden=true;for(const id of ["offspring","autoOffspring","penalize","renewable","balanced","outcomeLearning","learning","tile"]){$(id).disabled=true;}}
- renderStats(s);
+ renderStats(s);renderPlanner(s);
  const identity=(s.experiment??0)+":"+s.generation;
  if(!readOnly&&archiveGeneration!==identity){archiveGeneration=identity;refreshArchives();}
  renderSetup(s);
@@ -114,6 +141,7 @@ $("restart").onclick=()=>{if(topologyPreview()&&confirm("Архивироват�
 $("autoOffspring").onchange=$("penalize").onchange=()=>cmd({cmd:"auto_offspring",enabled:$("autoOffspring").checked,penalize:$("penalize").checked});
 $("renewable").onchange=()=>cmd({cmd:"renewable",enabled:$("renewable").checked});
 $("speedApply").onclick=()=>cmd({cmd:"speed",value:Number($("speed").value)});
+$("planning").onchange=()=>cmd({cmd:"planning",enabled:$("planning").checked});
 $("outcomeLearning").onchange=()=>cmd({cmd:"outcome_learning",enabled:$("outcomeLearning").checked});
 $("balanced").onchange=()=>cmd({cmd:"attention",balanced:$("balanced").checked});
 $("learning").onchange=()=>cmd({cmd:"learning",enabled:$("learning").checked});

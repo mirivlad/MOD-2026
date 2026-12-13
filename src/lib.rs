@@ -170,3 +170,5 @@ pub mod checkpoint;
 pub mod classic;
 
 pub mod lab;
+
+pub mod planner;

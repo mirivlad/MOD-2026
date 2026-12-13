@@ -59,6 +59,8 @@ pub struct Config {
     pub balanced_attention: bool,
     #[serde(default)]
     pub outcome_learning: bool,
+    #[serde(default)]
+    pub planning: bool,
     pub retention: f64,
     pub local_boost: f64,
     pub local_inhibition: f64,
@@ -81,6 +83,7 @@ impl Default for Config {
         Self {
             balanced_attention: false,
             outcome_learning: false,
+            planning: false,
             retention: 0.2,
             local_boost: 0.1,
             local_inhibition: 0.3,
@@ -520,6 +523,13 @@ impl Network {
         Ok(())
     }
     pub fn advance(&mut self, obs: Observation) -> Result<Transition, Error> {
+        self.advance_intended(obs, None)
+    }
+    fn advance_intended(
+        &mut self,
+        obs: Observation,
+        intention: Option<Action>,
+    ) -> Result<Transition, Error> {
         let tick = self.tick.checked_add(1).ok_or(Error::NumericOverflow)?;
         let c = self.config;
         let inputs = encode(obs);
@@ -578,6 +588,13 @@ impl Network {
                 (*a - self.nodes[i].fatigue).clamp(0.0, 1.0)
             };
         }
+        if let Some(action) = intention {
+            for (i, n) in self.nodes.iter().enumerate() {
+                if n.role == Role::Effector(action) {
+                    preliminary[i] = (0.75 + 0.25 * preliminary[i]).min(1.0);
+                }
+            }
+        }
         let mut means = [0.0; GROUPS];
         let mut counts = [0usize; GROUPS];
         let mut local: [Option<usize>; GROUPS] = [None; GROUPS];
@@ -600,6 +617,9 @@ impl Network {
             for (g, score) in group_scores.iter_mut().enumerate() {
                 *score = (*score - self.group_fatigue[g]).max(0.0);
             }
+        }
+        if intention.is_some() {
+            group_scores[3] = (group_scores[3] + 0.65).min(1.0);
         }
         let mut group_winner = None;
         for g in 0..GROUPS {
@@ -798,6 +818,8 @@ impl Network {
 pub struct Agent {
     network: Network,
     world: World,
+    #[serde(default)]
+    planner: Option<crate::planner::Planner>,
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Tick {
@@ -811,7 +833,15 @@ pub struct Tick {
 }
 impl Agent {
     pub fn new(network: Network, world: World) -> Self {
-        Self { network, world }
+        let planner = network.config.planning.then(|| {
+            let (w, h) = world.dimensions();
+            crate::planner::Planner::new(w, h)
+        });
+        Self {
+            network,
+            world,
+            planner,
+        }
     }
     pub fn network(&self) -> &Network {
         &self.network
@@ -819,8 +849,16 @@ impl Agent {
     pub fn world(&self) -> &World {
         &self.world
     }
+    pub fn planner(&self) -> Option<&crate::planner::Planner> {
+        self.planner.as_ref()
+    }
     pub fn set_config(&mut self, c: Config) -> Result<(), Error> {
-        self.network.set_config(c)
+        self.network.set_config(c)?;
+        if c.planning && self.planner.is_none() {
+            let (w, h) = self.world.dimensions();
+            self.planner = Some(crate::planner::Planner::new(w, h));
+        }
+        Ok(())
     }
     pub(crate) fn expand(&mut self, total: usize, max_edges: usize) -> Result<(), Error> {
         self.network.expand(total, max_edges)
@@ -835,7 +873,16 @@ impl Agent {
     }
     pub(crate) fn validate_state(&self) -> Result<(), Error> {
         self.network.validate_state()?;
-        self.world.validate_state()
+        self.world.validate_state()?;
+        if self.network.config.planning && self.planner.is_none()
+            || self
+                .planner
+                .as_ref()
+                .is_some_and(|p| !p.valid(self.world.dimensions()))
+        {
+            return Err(Error::InvalidValue);
+        }
+        Ok(())
     }
     pub fn advance(&mut self) -> Result<Tick, Error> {
         self.advance_with_recovery(false)
@@ -855,11 +902,23 @@ impl Agent {
         } else {
             Vec::new()
         };
-        let transition = self.network.advance(observation)?;
+        let intention = if self.network.config.planning {
+            self.planner
+                .as_mut()
+                .and_then(|p| p.update(self.world.position(), observation))
+        } else {
+            None
+        };
+        let transition = self.network.advance_intended(observation, intention)?;
         // No effector selected means a metabolic tick without motor action.
         let outcome = self
             .world
             .apply_with_recovery(transition.action.unwrap_or(Action::Wait), recover)?;
+        if self.network.config.planning
+            && let Some(p) = &mut self.planner
+        {
+            p.feedback(intention, outcome);
+        }
         let mut delayed_feedback = 0;
         if learn {
             self.network.expire_credit();
