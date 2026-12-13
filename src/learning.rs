@@ -44,7 +44,7 @@ pub struct Network {
 }
 
 impl Learning {
-    fn validate(self) -> Result<(), Error> {
+    pub(crate) fn validate(self) -> Result<(), Error> {
         if ![self.rate, self.decay, self.threshold, self.initial_weight]
             .into_iter()
             .all(unit)

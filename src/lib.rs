@@ -5,7 +5,7 @@ pub struct Edge {
     pub to: usize,
     pub weight: f64,
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Params {
     pub retention: f64,
     pub boost: f64,
@@ -160,3 +160,7 @@ mod tests {
 }
 
 pub mod learning;
+
+pub mod world;
+
+pub mod agent;
