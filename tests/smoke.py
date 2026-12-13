@@ -105,4 +105,27 @@ with tempfile.TemporaryDirectory() as directory:
         assert p.wait(timeout=10) == 0
     finally:
         stop(p)
+with tempfile.TemporaryDirectory() as directory:
+    p, state = start(sys.argv[1], directory)
+    try:
+        old = command({"cmd": "step"})
+        command({"cmd": "archive"})
+        expanded = command({"cmd": "expand", "total": 800, "max_edges": 4000})
+        assert expanded["tick"] == old["tick"]
+        assert expanded["nodes"][:400] == old["nodes"]
+        assert expanded["edges"] == old["edges"]
+        fresh = command({"cmd": "restart", "models": 400, "reserve": 600, "max_edges": 6000, "seed": 42})
+        assert fresh["experiment"] == 1 and fresh["generation"] == 0 and fresh["tick"] == 0
+        assert len(fresh["nodes"]) == 1000 and len(fresh["edges"]) == 1473
+        assert not fresh["running"] and fresh["parent"] is None
+        rows = json.loads(get("/api/archives"))
+        assert len(rows) == 2 and all(r["manual"] for r in rows)
+        for row in rows:
+            archived = json.loads(get("/api/archive/" + row["id"]))
+            assert archived["tick"] == old["tick"]
+            assert archived["archived"] and archived["vitals"]["health"] > 0
+        command({"cmd": "shutdown"})
+        assert p.wait(timeout=10) == 0
+    finally:
+        stop(p)
 print("HTTP smoke test passed")

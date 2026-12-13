@@ -367,6 +367,17 @@ impl Network {
             _ => None,
         }
     }
+    /// Append unused elements without changing existing IDs, topology or activity.
+    pub(crate) fn expand(&mut self, total: usize, max_edges: usize) -> Result<(), Error> {
+        if total < self.nodes.len() || max_edges < self.edges.len() {
+            return Err(Error::InvalidValue);
+        }
+        let mut c = self.config;
+        c.max_edges = max_edges;
+        self.set_config(c)?;
+        self.nodes.resize(total, Node::new(Role::Reserve));
+        Ok(())
+    }
     pub fn nodes(&self) -> &[Node] {
         &self.nodes
     }
@@ -643,6 +654,10 @@ impl Agent {
     pub fn set_config(&mut self, c: Config) -> Result<(), Error> {
         self.network.set_config(c)
     }
+    pub(crate) fn expand(&mut self, total: usize, max_edges: usize) -> Result<(), Error> {
+        self.network.expand(total, max_edges)
+    }
+
     pub fn set_tile(
         &mut self,
         p: crate::world::Position,

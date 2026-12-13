@@ -1,6 +1,6 @@
 "use strict";
 const $=id=>document.getElementById(id);
-let state=null,busy=false,polling=false,closed=false,points=[],archiveGeneration=null;
+let state=null,busy=false,polling=false,closed=false,points=[],archiveGeneration=null,setupExperiment=null;
 const archiveId=new URLSearchParams(location.hash.slice(1)).get("archive");
 const readOnly=archiveId!==null;
 const groups=["Рецепторы","Мотивация","Ассоциации","Эффекторы","Резерв"],palette=["#5bb7ef","#f0b968","#b99ce9","#56c8b7","#536674"];
@@ -28,10 +28,10 @@ function graph(){const c=$("graph"),ctx=c.getContext("2d"),w=c.width,h=c.height,
  const x0=12+g*w/5;ctx.fillStyle=palette[g];ctx.font="12px system-ui";ctx.fillText(groups[g],x0,20);
  const cols=Math.max(1,Math.ceil(Math.sqrt(ns.length/3))),rows=Math.max(1,Math.ceil(ns.length/cols));
  ns.forEach(([n,i],j)=>{points[i]={x:x0+7+(j%cols)*(w/5-25)/Math.max(1,cols-1),y:42+Math.floor(j/cols)*(h-65)/Math.max(1,rows-1),r:Math.max(2,Math.min(8,150/Math.max(1,rows)))};});}
- for(const e of state.edges){const a=points[e.from],b=points[e.to];if(!a||!b)continue;const focus=e.from===selected||e.to===selected;ctx.strokeStyle=e.weight<0?"#f18a86":"#56c8b7";ctx.globalAlpha=focus?.9:.12+Math.abs(e.weight)*.25;ctx.lineWidth=focus?1.8:0.6;ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();}
+ for(const e of state.edges){const a=points[e.from],b=points[e.to];if(!a||!b)continue;const focus=e.from===selected||e.to===selected;if(state.edges.length>2000&&!focus)continue;ctx.strokeStyle=e.weight<0?"#f18a86":"#56c8b7";ctx.globalAlpha=focus?.9:.12+Math.abs(e.weight)*.25;ctx.lineWidth=focus?1.8:0.6;ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();}
  ctx.globalAlpha=1;state.nodes.forEach((n,i)=>{const p=points[i];if(!p)return;ctx.fillStyle=palette[group(n)]||"#aaa";ctx.globalAlpha=.3+.7*n.activity;ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,Math.PI*2);ctx.fill();ctx.globalAlpha=1;if(i===winner||i===selected){ctx.strokeStyle=i===winner?"#fff0aa":"#ffffff";ctx.lineWidth=1.5;ctx.beginPath();ctx.arc(p.x,p.y,p.r+3,0,Math.PI*2);ctx.stroke();}});
  const n=state.nodes[selected];if(!n){$("inspect").textContent="Выберите узел";return;}
- const lines=state.edges.filter(e=>e.from===selected||e.to===selected);$("inspect").textContent="#"+selected+" · "+name(n,selected)+"\nАктивность "+n.activity.toFixed(4)+" · усталость "+n.fatigue.toFixed(4)+"\nСвязей: "+lines.length+"\n"+lines.slice(0,15).map(e=>e.from+" → "+e.to+" : "+e.weight.toFixed(4)).join(" · ");
+ const lines=state.edges.filter(e=>e.from===selected||e.to===selected);$("inspect").textContent="#"+selected+" · "+name(n,selected)+"\nАктивность "+n.activity.toFixed(4)+" · усталость "+n.fatigue.toFixed(4)+"\n"+(state.edges.length>2000?"Большая сеть: показаны связи выбранного узла.\n":"")+"Связей: "+lines.length+"\n"+lines.slice(0,15).map(e=>e.from+" → "+e.to+" : "+e.weight.toFixed(4)).join(" · ");
 }
 function history(){const c=$("history"),ctx=c.getContext("2d"),w=c.width,h=c.height;ctx.clearRect(0,0,w,h);const data=state.history;if(!data.length){$("historyRange").textContent="Нет отсчётов";return;}
  const t0=data[0].tick,t1=data.at(-1).tick;
@@ -55,8 +55,32 @@ function renderStats(s){
 }
 async function refreshArchives(){
  try{const r=await fetch("/api/archives");if(!r.ok)throw Error("HTTP "+r.status);const rows=await r.json();const box=$("archives");box.replaceChildren();$("archiveStatus").textContent="Архивов: "+rows.length+" · длительность жизни в тактах";
- const max=rows.reduce((m,v)=>Math.max(m,v.age),1);for(const row of rows){const a=document.createElement("a");a.className="archiveRow";a.href="/#archive="+encodeURIComponent(row.id);a.target="_blank";a.rel="noopener";const label=document.createElement("span");label.textContent="Поколение "+row.generation;const track=document.createElement("span");track.className="track";const fill=document.createElement("span");fill.className="fill";fill.style.display="block";fill.style.width=(row.age/max*100)+"%";track.append(fill);const age=document.createElement("span");age.textContent=row.age.toLocaleString("ru-RU");a.append(label,track,age);box.append(a);}
+ const max=rows.reduce((m,v)=>Math.max(m,v.age),1);for(const row of rows){const a=document.createElement("a");a.className="archiveRow";a.href="/#archive="+encodeURIComponent(row.id);a.target="_blank";a.rel="noopener";const label=document.createElement("span");label.textContent="Э"+(row.experiment??0)+" / П"+row.generation+(row.manual?" · снимок":"");const track=document.createElement("span");track.className="track";const fill=document.createElement("span");fill.className="fill";fill.style.display="block";fill.style.width=(row.age/max*100)+"%";track.append(fill);const age=document.createElement("span");age.textContent=row.age.toLocaleString("ru-RU");a.append(label,track,age);box.append(a);}
  }catch(e){$("archiveStatus").textContent="Ошибка архива: "+e.message;}
+}
+function readTopology(){return {models:Number($("initialModels").value),reserve:Number($("initialReserve").value),max_edges:Number($("initialEdges").value),seed:Number($("initialSeed").value)};}
+function topologyPreview(){
+ const t=readTopology(),extra=t.models-38,total=t.models+t.reserve,links=25+3*extra+(extra>1?extra:0);
+ const valid=Object.values(t).every(Number.isSafeInteger)&&t.models>=38&&t.reserve>=0&&total<=4096&&t.max_edges>=links&&t.max_edges<=20000&&t.seed>=0&&t.seed<=4294967295;
+ $("initialPreview").textContent="Всего "+total+" узлов · начальных связей "+links+" · "+(valid?"конфигурация допустима":"проверьте ограничения");
+ $("restart").disabled=!valid||!state||state.running||readOnly;
+ return valid;
+}
+function renderSetup(s){
+ const t=s.initial_topology;
+ $("topologyInfo").textContent="Сейчас: "+s.nodes.length+" узлов, "+s.edges.length+" / "+s.max_edges+" связей. "+(t?"При старте: "+t.models+" моделей + "+t.reserve+" резерва, seed "+t.seed:"Историческая конфигурация не записана");
+ $("node").max=s.nodes.length-1;
+ if(Number($("node").value)>=s.nodes.length)$("node").value=0;
+ if(readOnly){document.querySelector(".setupGrid").hidden=true;return;}
+ const id=s.experiment??0;
+ if(setupExperiment!==id){
+  setupExperiment=id;
+  $("initialModels").value=t?.models??38;$("initialReserve").value=t?.reserve??362;
+  $("initialEdges").value=t?.max_edges??2000;$("initialSeed").value=t?.seed??42;
+  $("expandTotal").value=s.nodes.length;$("expandEdges").value=s.max_edges;
+ }
+ $("expandTotal").min=s.nodes.length;$("expandEdges").min=s.edges.length;
+ $("expand").disabled=s.running;$("archiveNow").disabled=s.running;topologyPreview();
 }
 function render(s){state=s;$("tick").textContent=s.tick.toLocaleString("ru-RU");$("active").textContent=s.nodes.filter(n=>n.activity>.01).length;$("growth").textContent=s.nodes.filter(n=>role(n)==="Association").length+" / "+s.nodes.filter(n=>role(n)==="Reserve").length;$("edges").textContent=s.edges.length;$("state").textContent=s.running?"● Выполняется":s.vitals.health?"Ⅱ Пауза":"Агент погиб";$("position").textContent="Клетка "+s.position.x+", "+s.position.y;
  $("saved").textContent=s.status+(s.dirty?" · есть несохранённые изменения":"");$("balanced").checked=!!s.balanced_attention;$("balanced").disabled=s.running;$("learning").checked=s.learning;$("learning").disabled=s.running;document.querySelector('[data-cmd="step"]').disabled=s.running||!s.vitals.health;document.querySelector('[data-cmd="run"]').disabled=s.running||(!s.vitals.health&&!s.auto_offspring);$("tile").disabled=s.running;
@@ -64,23 +88,29 @@ function render(s){state=s;$("tick").textContent=s.tick.toLocaleString("ru-RU");
  const g=$("groups");g.replaceChildren();for(let i=0;i<4;i++)bar(g,groups[i],(s.last?.transition.group_scores??s.last?.transition.group_means)?.[i]||0,palette[i]);
  const t=s.last?.transition;$("decision").textContent=t?"Выбор: "+(t.selected==null?"нет":name(s.nodes[t.selected],t.selected))+" · действие: "+(actionNames[s.last.outcome.action]||"—")+" · "+JSON.stringify(s.last.outcome.effect):"Ожидание первого такта";
  const events=$("events"),log=[...s.events].reverse().join("\n");if(events.value!==log&&document.activeElement!==events)events.value=log;
- $("generation").textContent="Поколение "+(s.generation??0);
+ $("generation").textContent="Эксперимент "+(s.experiment??0)+" · поколение "+(s.generation??0);
  $("parentInfo").textContent=s.parent?"Родитель: "+s.parent.age+" тактов · "+s.parent.causes.join(", ")+" · "+s.parent.penalty.join("; "):"Первый агент";
  $("deathCause").textContent=s.vitals.health?"":("Причина гибели: "+(s.death_causes?.join(", ")||"не установлена"));
  $("offspring").disabled=s.running||s.vitals.health>0;
  $("autoOffspring").checked=!!s.auto_offspring;$("penalize").checked=s.auto_penalty!==false;$("renewable").checked=!!s.renewable;$("renewable").disabled=s.running;
  if(readOnly){$("state").textContent="Архив · только чтение";$("liveLink").hidden=false;document.querySelector("nav").hidden=true;for(const id of ["offspring","autoOffspring","penalize","renewable","balanced","learning","tile"]){$(id).disabled=true;}}
  renderStats(s);
- if(!readOnly&&archiveGeneration!==s.generation){archiveGeneration=s.generation;refreshArchives();}
+ const identity=(s.experiment??0)+":"+s.generation;
+ if(!readOnly&&archiveGeneration!==identity){archiveGeneration=identity;refreshArchives();}
+ renderSetup(s);
  drawWorld();graph();history();growthChart();
 }
-async function cmd(obj){if(busy||closed||readOnly)return;busy=true;try{while(polling)await new Promise(r=>setTimeout(r,25));const r=await fetch("/api/command",{method:"POST",headers:{"Content-Type":"application/json","X-MOD-Lab":"1"},body:JSON.stringify(obj)});const s=await r.json();if(!r.ok)throw Error(s.error);render(s);$("message").textContent="";if(obj.cmd==="shutdown"){closed=true;$("message").textContent="Сохранено. Приложение завершено.";$("state").textContent="Остановлено";}}catch(e){$("message").textContent=e.message;}finally{busy=false;}}
+async function cmd(obj){if(busy||closed||readOnly)return;busy=true;try{while(polling)await new Promise(r=>setTimeout(r,25));const r=await fetch("/api/command",{method:"POST",headers:{"Content-Type":"application/json","X-MOD-Lab":"1"},body:JSON.stringify(obj)});const s=await r.json();if(!r.ok)throw Error(s.error);render(s);if(obj.cmd==="archive"||obj.cmd==="restart")refreshArchives();if(obj.cmd==="expand"){$("expandTotal").value=s.nodes.length;$("expandEdges").value=s.max_edges;}$("message").textContent="";if(obj.cmd==="shutdown"){closed=true;$("message").textContent="Сохранено. Приложение завершено.";$("state").textContent="Остановлено";}}catch(e){$("message").textContent=e.message;}finally{busy=false;}}
 async function poll(){if(!busy&&!closed){polling=true;try{const r=await fetch("/api/state");if(!r.ok)throw Error("HTTP "+r.status);render(await r.json());}catch(e){$("message").textContent="Нет связи: "+e.message;}finally{polling=false;}}if(!closed)setTimeout(poll,500);}
 document.querySelectorAll("[data-cmd]").forEach(b=>b.onclick=()=>cmd({cmd:b.dataset.cmd}));
 $("copyEvents").onclick=async()=>{if(!state)return;const log=[...state.events].reverse().join("\n");try{await navigator.clipboard.writeText(log);$("message").textContent="Журнал скопирован";}catch(e){const box=$("events");box.value=log;box.focus();box.select();$("message").textContent="Журнал выделен — нажми Ctrl+C";}};
 $("offspring").onclick=()=>{if(state&&!state.vitals.health&&confirm("Сохранить родителя в архиве и создать нового агента с унаследованной сетью?"))cmd({cmd:"offspring",penalize:$("penalize").checked});};
 $("heatmap").onchange=()=>{if(state)drawWorld();};
 $("refreshArchives").onclick=refreshArchives;
+for(const id of ["initialModels","initialReserve","initialEdges","initialSeed"])$(id).oninput=topologyPreview;
+$("expand").onclick=()=>cmd({cmd:"expand",total:Number($("expandTotal").value),max_edges:Number($("expandEdges").value)});
+$("archiveNow").onclick=()=>cmd({cmd:"archive"});
+$("restart").onclick=()=>{if(topologyPreview()&&confirm("Архивировать текущего агента и начать новый эксперимент без наследования знаний?"))cmd({cmd:"restart",...readTopology()});};
 $("autoOffspring").onchange=$("penalize").onchange=()=>cmd({cmd:"auto_offspring",enabled:$("autoOffspring").checked,penalize:$("penalize").checked});
 $("renewable").onchange=()=>cmd({cmd:"renewable",enabled:$("renewable").checked});
 $("speedApply").onclick=()=>cmd({cmd:"speed",value:Number($("speed").value)});

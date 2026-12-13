@@ -12,6 +12,56 @@ use std::{
     time::{Duration, Instant},
 };
 pub const MAX_SPEED: u32 = 200;
+const MAX_NODES: usize = 4096;
+const MAX_EDGES: usize = 20000;
+const BASE_MODELS: usize = 38;
+const BASE_EDGES: usize = 25;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct InitialTopology {
+    models: usize,
+    reserve: usize,
+    max_edges: usize,
+    seed: u32,
+}
+impl Default for InitialTopology {
+    fn default() -> Self {
+        Self {
+            models: 38,
+            reserve: 362,
+            max_edges: 2000,
+            seed: 42,
+        }
+    }
+}
+impl InitialTopology {
+    fn validate(self) -> Result<usize, String> {
+        let total = self
+            .models
+            .checked_add(self.reserve)
+            .ok_or("Слишком много узлов")?;
+        if self.models < BASE_MODELS || total > MAX_NODES || self.max_edges > MAX_EDGES {
+            return Err(
+                "Начальные модели: 38–4096; суммарно до 4096 узлов; до 20000 связей".into(),
+            );
+        }
+        let extra = self.models - BASE_MODELS;
+        let links = BASE_EDGES + 3 * extra + if extra > 1 { extra } else { 0 };
+        if self.max_edges < links {
+            return Err(format!(
+                "Для такой начальной сети требуется минимум {links} связей"
+            ));
+        }
+        Ok(total)
+    }
+}
+// Reproducible topology initialization, independent of the cognitive RNG.
+fn topology_draw(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
 const MAX_FILE: u64 = 8 * 1024 * 1024;
 const QUOTA: u64 = 10 * 1024 * 1024 * 1024;
 const VERSION: u32 = 2;
@@ -91,6 +141,10 @@ struct Saved {
     auto_penalty: bool,
     #[serde(default)]
     renewable: bool,
+    #[serde(default)]
+    experiment: u64,
+    #[serde(default)]
+    initial_topology: Option<InitialTopology>,
 }
 fn default_penalty() -> bool {
     true
@@ -108,8 +162,9 @@ impl Saved {
         self.agent.validate_state().map_err(|e| format!("{e:?}"))?;
         let n = self.agent.network().nodes().len();
         let tick = self.agent.network().tick();
-        if n > 400
-            || self.agent.network().config().max_edges > 2000
+        if n > MAX_NODES
+            || self.agent.network().config().max_edges > MAX_EDGES
+            || self.initial_topology.is_some_and(|t| t.validate().is_err())
             || self.agent.world().dimensions() != (24, 24)
             || self.stats.as_ref().is_some_and(|s| {
                 s.visits.len() != 576
@@ -120,8 +175,9 @@ impl Saved {
             || self.events.len() > 100
             || self.last.as_ref().is_some_and(|t| {
                 t.transition.tick != tick
-                    || t.transition.activity.len() != n
-                    || t.transition.preliminary.len() != n
+                    || t.transition.activity.len() > n
+                    || t.transition.activity.len() < BASE_MODELS
+                    || t.transition.preliminary.len() != t.transition.activity.len()
             })
             || self.history.iter().any(|s| s.tick > tick)
         {
@@ -140,6 +196,10 @@ pub struct Lab {
     status: String,
 }
 fn initial(seed: u64) -> Result<Saved, Error> {
+    initial_with_topology(InitialTopology::default(), seed).map_err(|_| Error::InvalidValue)
+}
+fn initial_with_topology(topology: InitialTopology, seed: u64) -> Result<Saved, String> {
+    let total = topology.validate()?;
     let mut nodes = Vec::new();
     for i in 0..25 {
         nodes.push(Node::new(Role::Receptor(i)));
@@ -151,7 +211,8 @@ fn initial(seed: u64) -> Result<Saved, Error> {
     for a in Action::ALL {
         nodes.push(Node::new(Role::Effector(a)));
     }
-    nodes.resize(400, Node::new(Role::Reserve));
+    nodes.resize(topology.models, Node::new(Role::Association));
+    nodes.resize(total, Node::new(Role::Reserve));
     let mut edges = Vec::new();
     let mut add = |from, to, weight| edges.push(Edge { from, to, weight });
     // Explicit, editable-in-source innate links, not a pathfinder or learned solution.
@@ -169,7 +230,35 @@ fn initial(seed: u64) -> Result<Saved, Error> {
         add(base + 4, to, -0.75);
         add(25, to, 0.16);
     }
-    let network = classic::Network::new(nodes, edges, classic::Config::default(), seed)?;
+    // Generic initially connected models, no preassigned semantic knowledge.
+    let mut random = u64::from(topology.seed);
+    let extra = topology.models - BASE_MODELS;
+    for id in BASE_MODELS..topology.models {
+        let a = (topology_draw(&mut random) % 30) as usize;
+        let mut b = (topology_draw(&mut random) % 29) as usize;
+        if b >= a {
+            b += 1;
+        }
+        add(a, id, 0.2);
+        add(b, id, 0.2);
+        add(id, 30 + (topology_draw(&mut random) % 8) as usize, 0.15);
+        if extra > 1 {
+            let offset = 1 + (topology_draw(&mut random) % (extra - 1) as u64) as usize;
+            let to = BASE_MODELS + (id - BASE_MODELS + offset) % extra;
+            let weight = if topology_draw(&mut random) % 4 == 0 {
+                -0.15
+            } else {
+                0.15
+            };
+            add(id, to, weight);
+        }
+    }
+    let config = classic::Config {
+        max_edges: topology.max_edges,
+        ..classic::Config::default()
+    };
+    let network =
+        classic::Network::new(nodes, edges, config, seed).map_err(|e| format!("{e:?}"))?;
     let mut tiles = vec![Tile::Empty; 24 * 24];
     for y in 0..24 {
         for x in 0..24 {
@@ -202,7 +291,8 @@ fn initial(seed: u64) -> Result<Saved, Error> {
             hydration: 600,
             ..Vitals::FULL
         },
-    )?;
+    )
+    .map_err(|e| format!("{e:?}"))?;
     Ok(Saved {
         agent: classic::Agent::new(network, world),
         last: None,
@@ -214,6 +304,8 @@ fn initial(seed: u64) -> Result<Saved, Error> {
         auto_offspring: false,
         auto_penalty: true,
         renewable: false,
+        experiment: 0,
+        initial_topology: Some(topology),
     })
 }
 fn disk_usage(dir: &Path) -> Result<u64, String> {
@@ -460,11 +552,9 @@ impl Lab {
         let age = self.saved.agent.network().tick();
         let contexts = death_context(&self.saved);
         let mut child = initial(42).map_err(|e| format!("{e:?}"))?;
-        let mut network = self
-            .saved
-            .agent
-            .network()
-            .offspring(42u64.wrapping_add(generation));
+        let mut network = self.saved.agent.network().offspring(
+            u64::from(self.saved.initial_topology.map_or(42, |t| t.seed)).wrapping_add(generation),
+        );
         let mut penalty = Vec::new();
         if penalize {
             if let Some(t) = &self.saved.last
@@ -492,6 +582,8 @@ impl Lab {
         }
         child.agent = classic::Agent::new(network, child.agent.world().clone());
         child.generation = generation;
+        child.experiment = self.saved.experiment;
+        child.initial_topology = self.saved.initial_topology;
         child.auto_offspring = self.saved.auto_offspring;
         child.auto_penalty = self.saved.auto_penalty;
         child.renewable = self.saved.renewable;
@@ -501,23 +593,7 @@ impl Lab {
             contexts.iter().map(|(s, _)| s.to_string()).collect()
         };
         quota(&self.dir, 2)?;
-        let lineage = self.dir.join("lineage");
-        fs::create_dir_all(&lineage).map_err(|e| e.to_string())?;
-        let (archive, label) = (1u64..)
-            .find_map(|i| {
-                let label = format!("generation-{:06}-age-{age}-{i}", self.saved.generation);
-                let dir = lineage.join(&label);
-                match fs::create_dir(&dir) {
-                    Ok(()) => Some(Ok((dir, label))),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(e) => Some(Err(e.to_string())),
-                }
-            })
-            .expect("unbounded generation IDs")?;
-        // Archive parent before publishing child. Parent is never modified.
-        checkpoint::save_version(&archive, &self.saved, MAX_FILE, VERSION)
-            .map_err(|e| e.to_string())?;
-        let relative = format!("lineage/{label}");
+        let relative = self.archive_current(false)?;
         child.parent = Some(Parent {
             generation: self.saved.generation,
             age,
@@ -535,30 +611,119 @@ impl Lab {
         child
             .events
             .push_back(format!("0: Архив родителя: {relative}"));
-        child.validate()?;
-        let path = checkpoint::save_version(&self.dir, &child, MAX_FILE, VERSION)
+        self.publish_replacement(child, "Потомок сохранён")
+    }
+    fn archive_current(&self, manual: bool) -> Result<String, String> {
+        self.saved.validate()?;
+        let age = self.saved.agent.network().tick();
+        let lineage = self.dir.join("lineage");
+        fs::create_dir_all(&lineage).map_err(|e| e.to_string())?;
+        let (archive, label) = (1u64..)
+            .find_map(|i| {
+                let prefix = if self.saved.experiment == 0 {
+                    String::new()
+                } else {
+                    format!("experiment-{:06}-", self.saved.experiment)
+                };
+                let kind = if manual { "manual-" } else { "" };
+                let label = format!(
+                    "{prefix}{kind}generation-{:06}-age-{age}-{i}",
+                    self.saved.generation
+                );
+                let dir = lineage.join(&label);
+                match fs::create_dir(&dir) {
+                    Ok(()) => Some(Ok((dir, label))),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e.to_string())),
+                }
+            })
+            .expect("unbounded archive IDs")?;
+        checkpoint::save_version(&archive, &self.saved, MAX_FILE, VERSION)
             .map_err(|e| e.to_string())?;
-        // The child's checkpoint is already durable: only now switch the active state.
-        self.saved = child;
+        Ok(format!("lineage/{label}"))
+    }
+    fn publish_replacement(&mut self, next: Saved, label: &str) -> Result<(), String> {
+        next.validate()?;
+        let path = checkpoint::save_version(&self.dir, &next, MAX_FILE, VERSION)
+            .map_err(|e| e.to_string())?;
+        self.saved = next;
+        self.running = false;
         self.dirty = false;
         self.last_save = Instant::now();
         self.status = format!(
-            "Потомок сохранён: {}",
+            "{label}: {}",
             path.file_name().unwrap_or_default().to_string_lossy()
         );
-        // Rotation never touches lineage archives. Report cleanup errors without undoing a committed birth.
         match checkpoint::entries(&self.dir) {
             Ok(files) => {
                 for (_, old) in files.iter().take(files.len().saturating_sub(KEEP)) {
                     if let Err(e) = fs::remove_file(old) {
-                        self.status = format!("Потомок сохранён, ошибка ротации: {e}");
+                        self.status = format!("{label}; ошибка ротации: {e}");
                         break;
                     }
                 }
             }
-            Err(e) => self.status = format!("Потомок сохранён, ошибка ротации: {e}"),
+            Err(e) => self.status = format!("{label}; ошибка ротации: {e}"),
         }
         Ok(())
+    }
+    fn restart(&mut self, topology: InitialTopology) -> Result<(), String> {
+        if self.running {
+            return Err("Сначала пауза".into());
+        }
+        let mut fresh = initial_with_topology(topology, u64::from(topology.seed))?;
+        let mut max_experiment = self.saved.experiment;
+        if let Some(rows) = self.archives()?.as_array() {
+            for row in rows {
+                max_experiment = max_experiment.max(row["experiment"].as_u64().unwrap_or(0));
+            }
+        }
+        fresh.experiment = max_experiment
+            .checked_add(1)
+            .ok_or("Переполнение номера эксперимента")?;
+        let mut c = fresh.agent.network().config();
+        c.balanced_attention = self.saved.agent.network().config().balanced_attention;
+        c.plasticity = self.saved.agent.network().config().plasticity;
+        fresh.agent.set_config(c).map_err(|e| format!("{e:?}"))?;
+        fresh.auto_offspring = self.saved.auto_offspring;
+        fresh.auto_penalty = self.saved.auto_penalty;
+        fresh.renewable = self.saved.renewable;
+        fresh.validate()?;
+        quota(&self.dir, 2)?;
+        let archive = self.archive_current(true)?;
+        fresh.events.push_back(format!("0: Новый эксперимент {}; моделей {}, резерв {}, лимит связей {}, seed {}; предыдущий агент: {archive}",fresh.experiment,topology.models,topology.reserve,topology.max_edges,topology.seed));
+        self.publish_replacement(fresh, "Новый эксперимент сохранён")
+    }
+    fn expand(&mut self, total: usize, max_edges: usize) -> Result<(), String> {
+        if self.running {
+            return Err("Сначала пауза".into());
+        }
+        if total > MAX_NODES
+            || max_edges > MAX_EDGES
+            || total < self.saved.agent.network().nodes().len()
+            || max_edges < self.saved.agent.network().edges().len()
+        {
+            return Err("Недопустимый размер сети или лимит связей".into());
+        }
+        // Persist both the pre-intervention and replacement state, without changing the generation.
+        quota(&self.dir, 2)?;
+        self.save()?;
+        let mut next = self.saved.clone();
+        let before = next.agent.network().nodes().len();
+        next.agent
+            .expand(total, max_edges)
+            .map_err(|e| format!("{e:?}"))?;
+        if next.events.len() >= 100 {
+            next.events.pop_front();
+        }
+        next.events.push_back(format!(
+            "{}: Вмешательство: резерв +{}, узлов {}, лимит связей {}",
+            next.agent.network().tick(),
+            total - before,
+            total,
+            max_edges
+        ));
+        self.publish_replacement(next, "Размер сети изменён")
     }
     pub fn command(&mut self, cmd: Command) -> Result<bool, String> {
         match cmd {
@@ -654,6 +819,26 @@ impl Lab {
                 self.dirty = true;
                 self.save()?;
             }
+            Command::Expand { total, max_edges } => self.expand(total, max_edges)?,
+            Command::Restart {
+                models,
+                reserve,
+                max_edges,
+                seed,
+            } => self.restart(InitialTopology {
+                models,
+                reserve,
+                max_edges,
+                seed,
+            })?,
+            Command::Archive => {
+                if self.running {
+                    return Err("Сначала пауза".into());
+                }
+                quota(&self.dir, 1)?;
+                let archive = self.archive_current(true)?;
+                self.status = format!("Архив сохранён: {archive}");
+            }
             Command::Offspring { penalize } => self.offspring(penalize)?,
             Command::Shutdown => {
                 self.running = false;
@@ -675,16 +860,16 @@ impl Lab {
                 continue;
             }
             let name = e.file_name().to_string_lossy().into_owned();
-            if let Some((generation, age)) = archive_label(&name)
+            if let Some((experiment, generation, age, manual)) = archive_label(&name)
                 && !checkpoint::entries(&e.path())
                     .map_err(|e| e.to_string())?
                     .is_empty()
             {
-                rows.push((generation, age, name));
+                rows.push((experiment, generation, age, manual, name));
             }
         }
         rows.sort_by(|a, b| b.cmp(a));
-        Ok(serde_json::json!(rows.into_iter().map(|(generation,age,id)|serde_json::json!({"generation":generation,"age":age,"id":id})).collect::<Vec<_>>()))
+        Ok(serde_json::json!(rows.into_iter().map(|(experiment,generation,age,manual,id)|serde_json::json!({"experiment":experiment,"generation":generation,"age":age,"manual":manual,"id":id})).collect::<Vec<_>>()))
     }
     pub fn archive(&self, id: &str) -> Result<serde_json::Value, String> {
         if archive_label(id).is_none() {
@@ -735,7 +920,21 @@ impl Lab {
         )
     }
 }
-fn archive_label(id: &str) -> Option<(u64, u64)> {
+fn archive_label(id: &str) -> Option<(u64, u64, u64, bool)> {
+    let (experiment, id) = if let Some(s) = id.strip_prefix("experiment-") {
+        let (n, rest) = s.split_once('-')?;
+        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (n.parse::<u64>().ok()?, rest)
+    } else {
+        (0, id)
+    };
+    let (manual, id) = if let Some(s) = id.strip_prefix("manual-") {
+        (true, s)
+    } else {
+        (false, id)
+    };
     let (generation, rest) = id.strip_prefix("generation-")?.split_once("-age-")?;
     let (age, seq) = rest.split_once('-')?;
     if [generation, age, seq]
@@ -745,7 +944,12 @@ fn archive_label(id: &str) -> Option<(u64, u64)> {
         return None;
     }
     seq.parse::<u64>().ok()?;
-    Some((generation.parse().ok()?, age.parse().ok()?))
+    Some((
+        experiment,
+        generation.parse().ok()?,
+        age.parse().ok()?,
+        manual,
+    ))
 }
 fn state_json(
     saved: &Saved,
@@ -765,7 +969,8 @@ fn state_json(
         "balanced_attention":n.config().balanced_attention,"generation":saved.generation,"parent":saved.parent,
         "death_causes":death_context(saved).iter().map(|(s,_)|*s).collect::<Vec<_>>(),
         "stats":saved.stats,"auto_offspring":saved.auto_offspring,"auto_penalty":saved.auto_penalty,
-        "renewable":saved.renewable,"archived":archived})
+        "renewable":saved.renewable,"archived":archived,"experiment":saved.experiment,"initial_topology":saved.initial_topology,
+        "max_edges":n.config().max_edges,"max_nodes":MAX_NODES,"max_edge_limit":MAX_EDGES})
 }
 
 #[derive(Debug, Deserialize)]
@@ -774,20 +979,208 @@ pub enum Command {
     Run,
     Pause,
     Step,
-    Speed { value: u32 },
+    Speed {
+        value: u32,
+    },
     Save,
-    Learning { enabled: bool },
-    Tile { x: usize, y: usize, tile: Tile },
-    Attention { balanced: bool },
-    AutoOffspring { enabled: bool, penalize: bool },
-    Renewable { enabled: bool },
-    Offspring { penalize: bool },
+    Learning {
+        enabled: bool,
+    },
+    Tile {
+        x: usize,
+        y: usize,
+        tile: Tile,
+    },
+    Attention {
+        balanced: bool,
+    },
+    AutoOffspring {
+        enabled: bool,
+        penalize: bool,
+    },
+    Renewable {
+        enabled: bool,
+    },
+    Expand {
+        total: usize,
+        max_edges: usize,
+    },
+    Restart {
+        models: usize,
+        reserve: usize,
+        max_edges: usize,
+        seed: u32,
+    },
+    Archive,
+    Offspring {
+        penalize: bool,
+    },
     Shutdown,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn initial_topology_is_seeded_connected_and_bounded() {
+        let topology = InitialTopology {
+            models: 400,
+            reserve: 600,
+            max_edges: 6000,
+            seed: 42,
+        };
+        let a = initial_with_topology(topology, 42).unwrap();
+        let b = initial_with_topology(topology, 42).unwrap();
+        assert_eq!(a, b);
+        let n = a.agent.network();
+        assert_eq!(n.nodes().len(), 1000);
+        assert_eq!(
+            n.nodes()
+                .iter()
+                .filter(|n| n.role == Role::Association)
+                .count(),
+            362
+        );
+        assert_eq!(
+            n.nodes().iter().filter(|n| n.role == Role::Reserve).count(),
+            600
+        );
+        assert_eq!(n.edges().len(), 1473);
+        for id in 38..400 {
+            assert!(n.edges().iter().any(|e| e.to == id));
+            assert!(n.edges().iter().any(|e| e.from == id));
+        }
+        let other = initial_with_topology(
+            InitialTopology {
+                seed: 43,
+                ..topology
+            },
+            43,
+        )
+        .unwrap();
+        assert_ne!(n.edges(), other.agent.network().edges());
+        assert!(
+            initial_with_topology(
+                InitialTopology {
+                    max_edges: 100,
+                    ..topology
+                },
+                42
+            )
+            .is_err()
+        );
+        assert!(
+            initial_with_topology(
+                InitialTopology {
+                    reserve: 4096,
+                    ..topology
+                },
+                42
+            )
+            .is_err()
+        );
+        assert!(
+            initial_with_topology(
+                InitialTopology {
+                    models: 37,
+                    ..topology
+                },
+                42
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn archive_restart_and_expansion_preserve_old_agents_and_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "mod2026-restart-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut lab = Lab::open(&dir).unwrap();
+        for _ in 0..15 {
+            lab.step().unwrap();
+        }
+        let original = lab.saved.clone();
+        lab.command(Command::Archive).unwrap();
+        assert_eq!(lab.saved, original);
+        let rows = lab.archives().unwrap();
+        let id = rows[0]["id"].as_str().unwrap();
+        assert_eq!(rows[0]["manual"], true);
+        assert_eq!(lab.archive(id).unwrap()["tick"], 15);
+        assert_eq!(lab.archive(id).unwrap()["vitals"]["health"], 1000);
+        lab.command(Command::Expand {
+            total: 800,
+            max_edges: 4000,
+        })
+        .unwrap();
+        assert_eq!(lab.saved.agent.network().tick(), 15);
+        assert_eq!(
+            &lab.saved.agent.network().nodes()[..400],
+            original.agent.network().nodes()
+        );
+        assert_eq!(
+            lab.saved.agent.network().edges(),
+            original.agent.network().edges()
+        );
+        assert_eq!(Lab::open(&dir).unwrap().saved, lab.saved);
+        let before = lab.saved.clone();
+        assert!(
+            lab.command(Command::Restart {
+                models: 1000,
+                reserve: 100,
+                max_edges: 25,
+                seed: 42
+            })
+            .is_err()
+        );
+        assert_eq!(lab.saved, before);
+        lab.command(Command::Restart {
+            models: 400,
+            reserve: 600,
+            max_edges: 6000,
+            seed: 17,
+        })
+        .unwrap();
+        assert_eq!(lab.saved.experiment, 1);
+        assert_eq!(lab.saved.generation, 0);
+        assert_eq!(lab.saved.agent.network().tick(), 0);
+        assert_eq!(lab.saved.agent.world().vitals().health, 1000);
+        assert!(lab.saved.parent.is_none());
+        assert_eq!(lab.saved.agent.network().edges().len(), 1473);
+        assert_eq!(lab.archives().unwrap().as_array().unwrap().len(), 2);
+        assert_eq!(Lab::open(&dir).unwrap().saved, lab.saved);
+        lab.command(Command::Restart {
+            models: 38,
+            reserve: 362,
+            max_edges: 2000,
+            seed: 42,
+        })
+        .unwrap();
+        assert_eq!(lab.saved.experiment, 2);
+        assert_eq!(lab.archives().unwrap()[0]["experiment"], 1);
+        assert_eq!(lab.archive(id).unwrap()["tick"], 15);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn maximum_topology_fits_snapshot_budget() {
+        let t = InitialTopology {
+            models: 4096,
+            reserve: 0,
+            max_edges: 20000,
+            seed: 42,
+        };
+        let mut s = initial_with_topology(t, 42).unwrap();
+        s.agent.advance().unwrap();
+        s.validate().unwrap();
+        let bytes = serde_json::to_vec(&s).unwrap();
+        assert!((bytes.len() as u64) + 52 < MAX_FILE);
+        let restored: Saved = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(s, restored);
+    }
     #[test]
     fn initial_layout_and_limits() {
         let s = initial(42).unwrap();
