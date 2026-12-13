@@ -30,6 +30,18 @@ struct Saved {
     last: Option<classic::Tick>,
     history: VecDeque<Sample>,
     events: VecDeque<String>,
+    #[serde(default)]
+    generation: u64,
+    #[serde(default)]
+    parent: Option<Parent>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Parent {
+    generation: u64,
+    age: u64,
+    archive: String,
+    causes: Vec<String>,
+    penalty: Vec<String>,
 }
 impl Saved {
     fn validate(&self) -> Result<(), String> {
@@ -131,7 +143,69 @@ fn initial(seed: u64) -> Result<Saved, Error> {
         last: None,
         history: VecDeque::new(),
         events: VecDeque::new(),
+        generation: 0,
+        parent: None,
     })
+}
+fn disk_usage(dir: &Path) -> Result<u64, String> {
+    let mut total = 0u64;
+    for e in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let e = e.map_err(|e| e.to_string())?;
+        let kind = e.file_type().map_err(|e| e.to_string())?;
+        let size = if kind.is_file() {
+            e.metadata().map_err(|e| e.to_string())?.len()
+        } else if kind.is_dir() {
+            disk_usage(&e.path())?
+        } else {
+            0
+        };
+        total = total.saturating_add(size);
+    }
+    Ok(total)
+}
+fn quota(dir: &Path, files: u64) -> Result<(), String> {
+    if disk_usage(dir)?.saturating_add(MAX_FILE.saturating_mul(files)) > QUOTA {
+        return Err("Дисковая квота; освободите место".into());
+    }
+    Ok(())
+}
+fn death_context(s: &Saved) -> Vec<(&'static str, Role)> {
+    let v = s.agent.world().vitals();
+    if v.alive() {
+        return Vec::new();
+    }
+    let mut causes = Vec::new();
+    if v.hydration == 0 {
+        causes.push(("Обезвоживание", Role::Motivation(Need::Water)));
+    }
+    if v.energy == 0 {
+        causes.push(("Истощение", Role::Motivation(Need::Energy)));
+    }
+    // The final observation can precede a movement; use the terminal position
+    // and tile, not a possibly subsequently edited map.
+    if let Some(t) = &s.last {
+        {
+            let hazard = match t.outcome.action {
+                Action::North if t.outcome.effect == crate::world::Effect::Moved => {
+                    t.observation.local[1] == Tile::Hazard
+                }
+                Action::East if t.outcome.effect == crate::world::Effect::Moved => {
+                    t.observation.local[2] == Tile::Hazard
+                }
+                Action::South if t.outcome.effect == crate::world::Effect::Moved => {
+                    t.observation.local[3] == Tile::Hazard
+                }
+                Action::West if t.outcome.effect == crate::world::Effect::Moved => {
+                    t.observation.local[4] == Tile::Hazard
+                }
+                _ => t.observation.local[0] == Tile::Hazard,
+            };
+            if hazard {
+                causes.push(("Опасная клетка", Role::Receptor(4)));
+            }
+        }
+    }
+    causes
 }
 impl Lab {
     pub fn open(dir: &Path) -> Result<Self, String> {
@@ -229,16 +303,7 @@ impl Lab {
     pub fn save(&mut self) -> Result<(), String> {
         self.saved.validate()?;
         let result = (|| -> Result<PathBuf, String> {
-            let mut used = 0u64;
-            for e in fs::read_dir(&self.dir).map_err(|e| e.to_string())? {
-                let e = e.map_err(|e| e.to_string())?;
-                if e.file_type().map_err(|e| e.to_string())?.is_file() {
-                    used = used.saturating_add(e.metadata().map_err(|e| e.to_string())?.len());
-                }
-            }
-            if used.saturating_add(MAX_FILE) > QUOTA {
-                return Err("Дисковая квота; освободите место".into());
-            }
+            quota(&self.dir, 1)?;
             let p = checkpoint::save_version(&self.dir, &self.saved, MAX_FILE, VERSION)
                 .map_err(|e| e.to_string())?;
             let files = checkpoint::entries(&self.dir).map_err(|e| e.to_string())?;
@@ -268,6 +333,115 @@ impl Lab {
     pub fn autosave(&mut self) -> Result<(), String> {
         if self.dirty && self.last_save.elapsed() >= Duration::from_secs(30) {
             self.save()?;
+        }
+        Ok(())
+    }
+    fn offspring(&mut self, penalize: bool) -> Result<(), String> {
+        if self.running || self.saved.agent.world().vitals().alive() {
+            return Err("Потомок создаётся только после гибели агента".into());
+        }
+        let generation = self
+            .saved
+            .generation
+            .checked_add(1)
+            .ok_or("Переполнение поколения")?;
+        let age = self.saved.agent.network().tick();
+        let contexts = death_context(&self.saved);
+        let mut child = initial(42).map_err(|e| format!("{e:?}"))?;
+        let mut network = self
+            .saved
+            .agent
+            .network()
+            .offspring(42u64.wrapping_add(generation));
+        let mut penalty = Vec::new();
+        if penalize {
+            if let Some(t) = &self.saved.last
+                && let Some(to) = t.transition.selected
+                && network.nodes().get(to).is_some_and(|n| {
+                    matches!(n.role, Role::Association | Role::Effector(Action::Wait))
+                })
+                && t.outcome.action == Action::Wait
+            {
+                for (cause, role) in &contexts {
+                    if let Some(from) = network.nodes().iter().position(|n| n.role == *role)
+                        && let Some((old, new)) = network.death_penalty(from, to)
+                    {
+                        penalty.push(format!("{cause}: #{from} → #{to}: {old:.3} → {new:.3}"));
+                    }
+                }
+            }
+            if penalty.is_empty() {
+                penalty.push(
+                    "Штраф не применён: нет подходящей связи/атрибуции или исчерпан бюджет".into(),
+                );
+            }
+        } else {
+            penalty.push("Контрольный потомок: без штрафа".into());
+        }
+        child.agent = classic::Agent::new(network, child.agent.world().clone());
+        child.generation = generation;
+        let causes: Vec<String> = if contexts.is_empty() {
+            vec!["Причина не определена".into()]
+        } else {
+            contexts.iter().map(|(s, _)| s.to_string()).collect()
+        };
+        quota(&self.dir, 2)?;
+        let lineage = self.dir.join("lineage");
+        fs::create_dir_all(&lineage).map_err(|e| e.to_string())?;
+        let (archive, label) = (1u64..)
+            .find_map(|i| {
+                let label = format!("generation-{:06}-age-{age}-{i}", self.saved.generation);
+                let dir = lineage.join(&label);
+                match fs::create_dir(&dir) {
+                    Ok(()) => Some(Ok((dir, label))),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(e.to_string())),
+                }
+            })
+            .expect("unbounded generation IDs")?;
+        // Archive parent before publishing child. Parent is never modified.
+        checkpoint::save_version(&archive, &self.saved, MAX_FILE, VERSION)
+            .map_err(|e| e.to_string())?;
+        let relative = format!("lineage/{label}");
+        child.parent = Some(Parent {
+            generation: self.saved.generation,
+            age,
+            archive: relative.clone(),
+            causes: causes.clone(),
+            penalty: penalty.clone(),
+        });
+        child.events.push_back(format!(
+            "0: Поколение {generation}, родитель жил {age} тактов; причина: {}",
+            causes.join(", ")
+        ));
+        for p in &penalty {
+            child.events.push_back(format!("0: {p}"));
+        }
+        child
+            .events
+            .push_back(format!("0: Архив родителя: {relative}"));
+        child.validate()?;
+        let path = checkpoint::save_version(&self.dir, &child, MAX_FILE, VERSION)
+            .map_err(|e| e.to_string())?;
+        // The child's checkpoint is already durable: only now switch the active state.
+        self.saved = child;
+        self.dirty = false;
+        self.last_save = Instant::now();
+        self.status = format!(
+            "Потомок сохранён: {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+        // Rotation never touches lineage archives. Report cleanup errors without undoing a committed birth.
+        match checkpoint::entries(&self.dir) {
+            Ok(files) => {
+                for (_, old) in files.iter().take(files.len().saturating_sub(KEEP)) {
+                    if let Err(e) = fs::remove_file(old) {
+                        self.status = format!("Потомок сохранён, ошибка ротации: {e}");
+                        break;
+                    }
+                }
+            }
+            Err(e) => self.status = format!("Потомок сохранён, ошибка ротации: {e}"),
         }
         Ok(())
     }
@@ -326,6 +500,7 @@ impl Lab {
                 self.dirty = true;
                 self.save()?;
             }
+            Command::Offspring { penalize } => self.offspring(penalize)?,
             Command::Shutdown => {
                 self.running = false;
                 self.save()?;
@@ -341,7 +516,8 @@ impl Lab {
         serde_json::json!({"tick":n.tick(),"running":self.running,"speed":self.speed,"status":self.status,
             "nodes":n.nodes(),"edges":n.edges(),"learning":n.config().plasticity,"last":self.saved.last,
             "dimensions":w.dimensions(),"tiles":w.tiles(),"position":w.position(),"vitals":w.vitals(),
-            "history":self.saved.history,"events":self.saved.events,"dirty":self.dirty})
+            "history":self.saved.history,"events":self.saved.events,"dirty":self.dirty,
+            "generation":self.saved.generation,"parent":self.saved.parent,"death_causes":death_context(&self.saved).iter().map(|(s,_)|*s).collect::<Vec<_>>()})
     }
 }
 #[derive(Debug, Deserialize)]
@@ -354,6 +530,7 @@ pub enum Command {
     Save,
     Learning { enabled: bool },
     Tile { x: usize, y: usize, tile: Tile },
+    Offspring { penalize: bool },
     Shutdown,
 }
 
@@ -405,6 +582,64 @@ mod tests {
         assert_eq!(restored.state()["tick"], terminal["tick"]);
         assert_eq!(restored.state()["vitals"], terminal["vitals"]);
         assert!(!restored.running());
+        let parent = lab.saved.clone();
+        assert_eq!(death_context(&parent)[0].0, "Обезвоживание");
+        lab.command(Command::Offspring { penalize: true }).unwrap();
+        assert_eq!(lab.state()["tick"], 0);
+        assert_eq!(lab.state()["vitals"]["health"], 1000);
+        assert_eq!(lab.state()["generation"], 1);
+        assert!(!lab.running());
+        let meta = lab.saved.parent.as_ref().unwrap();
+        assert_eq!(meta.age, 228);
+        assert!(meta.penalty.iter().any(|p| p.contains("→ #38")));
+        let archive = Lab::open(&dir.join(&meta.archive)).unwrap();
+        assert_eq!(archive.saved, parent);
+        let control_dir = dir.join("control");
+        fs::create_dir(&control_dir).unwrap();
+        checkpoint::save_version(&control_dir, &parent, MAX_FILE, VERSION).unwrap();
+        let mut control = Lab::open(&control_dir).unwrap();
+        control
+            .command(Command::Offspring { penalize: false })
+            .unwrap();
+        let expected = parent.agent.network().offspring(43);
+        assert_eq!(control.saved.agent.network(), &expected);
+        let edge = |n: &classic::Network| {
+            n.edges()
+                .iter()
+                .find(|e| e.from == 27 && e.to == 38)
+                .map_or(0.0, |e| e.weight)
+        };
+        assert!(
+            (edge(lab.saved.agent.network()) - (edge(&expected) - 0.5).max(-1.0)).abs() < 1e-12
+        );
+        println!("offspring penalty: {:?}", meta.penalty);
+
+        assert_eq!(Lab::open(&dir).unwrap().saved, lab.saved);
+        assert!(lab.command(Command::Offspring { penalize: true }).is_err());
+        assert_eq!(
+            lab.saved
+                .agent
+                .network()
+                .nodes()
+                .iter()
+                .filter(|n| n.role == Role::Association)
+                .count(),
+            parent
+                .agent
+                .network()
+                .nodes()
+                .iter()
+                .filter(|n| n.role == Role::Association)
+                .count()
+        );
+        assert!(
+            lab.saved
+                .agent
+                .network()
+                .nodes()
+                .iter()
+                .all(|n| n.activity == 0.0 && n.fatigue == 0.0)
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

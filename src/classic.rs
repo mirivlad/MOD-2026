@@ -306,6 +306,54 @@ impl Network {
             patterns: BTreeSet::new(),
         })
     }
+    /// Experimental intergenerational inheritance; not an original MOD-2 rule.
+    pub(crate) fn offspring(&self, seed: u64) -> Self {
+        let mut child = self.clone();
+        if let Some(p) = child.probe.take() {
+            child.edges.retain(|e| e.to != p.node);
+        }
+        for n in &mut child.nodes {
+            n.activity = 0.0;
+            n.fatigue = 0.0;
+        }
+        child.tick = 0;
+        child.rng = seed;
+        child
+    }
+    /// Contextual negative adjustment, never changes the parent.
+    pub(crate) fn death_penalty(&mut self, from: usize, to: usize) -> Option<(f64, f64)> {
+        if from == to
+            || from >= self.nodes.len()
+            || to >= self.nodes.len()
+            || self.nodes[from].role == Role::Reserve
+            || self.nodes[to].role == Role::Reserve
+        {
+            return None;
+        }
+        match self
+            .edges
+            .binary_search_by_key(&(from, to), |e| (e.from, e.to))
+        {
+            Ok(i) => {
+                let old = self.edges[i].weight;
+                let new = (old - 0.5).max(-1.0);
+                self.edges[i].weight = new;
+                Some((old, new))
+            }
+            Err(i) if self.edges.len() < self.config.max_edges => {
+                self.edges.insert(
+                    i,
+                    Edge {
+                        from,
+                        to,
+                        weight: -0.5,
+                    },
+                );
+                Some((0.0, -0.5))
+            }
+            _ => None,
+        }
+    }
     pub fn nodes(&self) -> &[Node] {
         &self.nodes
     }

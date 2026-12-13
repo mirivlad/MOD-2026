@@ -30,7 +30,7 @@ function graph(){const c=$("graph"),ctx=c.getContext("2d"),w=c.width,h=c.height,
  const n=state.nodes[selected];if(!n){$("inspect").textContent="Выберите узел";return;}
  const lines=state.edges.filter(e=>e.from===selected||e.to===selected);$("inspect").textContent="#"+selected+" · "+name(n,selected)+"\nАктивность "+n.activity.toFixed(4)+" · усталость "+n.fatigue.toFixed(4)+"\nСвязей: "+lines.length+"\n"+lines.slice(0,15).map(e=>e.from+" → "+e.to+" : "+e.weight.toFixed(4)).join(" · ");
 }
-function history(){const c=$("history"),ctx=c.getContext("2d"),w=c.width,h=c.height;ctx.clearRect(0,0,w,h);const data=state.history;if(!data.length)return;
+function history(){const c=$("history"),ctx=c.getContext("2d"),w=c.width,h=c.height;ctx.clearRect(0,0,w,h);const data=state.history;if(!data.length){$("historyRange").textContent="Нет отсчётов";return;}
  const t0=data[0].tick,t1=data.at(-1).tick;
  for(let i=0;i<=4;i++){ctx.strokeStyle="#2c3b48";ctx.beginPath();ctx.moveTo(32,10+i*(h-30)/4);ctx.lineTo(w-10,10+i*(h-30)/4);ctx.stroke();ctx.fillStyle="#9aafbd";ctx.font="11px system-ui";ctx.fillText(100-i*25+"%",0,14+i*(h-30)/4);}
  for(const [k,color] of [["energy","#93d77c"],["hydration","#5bb7ef"],["health","#f18a86"],["stamina","#aab8c5"]]){ctx.strokeStyle=color;ctx.lineWidth=1.7;ctx.beginPath();data.forEach((d,i)=>{const x=32+(d.tick-t0)/Math.max(1,t1-t0)*(w-42),y=10+(1-d.vitals[k]/1000)*(h-30);if(i)ctx.lineTo(x,y);else ctx.moveTo(x,y);});ctx.stroke();}
@@ -47,12 +47,18 @@ function render(s){state=s;$("tick").textContent=s.tick.toLocaleString("ru-RU");
  const v=$("vitals");v.replaceChildren();for(const [k,label,color] of [["energy","Энергия","#93d77c"],["hydration","Вода","#5bb7ef"],["stamina","Выносливость","#aab8c5"],["health","Здоровье","#f18a86"]])bar(v,label,s.vitals[k]/1000,color);
  const g=$("groups");g.replaceChildren();for(let i=0;i<4;i++)bar(g,groups[i],s.last?.transition.group_means[i]||0,palette[i]);
  const t=s.last?.transition;$("decision").textContent=t?"Выбор: "+(t.selected==null?"нет":name(s.nodes[t.selected],t.selected))+" · действие: "+(actionNames[s.last.outcome.action]||"—")+" · "+JSON.stringify(s.last.outcome.effect):"Ожидание первого такта";
- const events=$("events");events.replaceChildren();for(const e of [...s.events].reverse()){const d=document.createElement("div");d.textContent=e;events.append(d);}
+ const events=$("events"),log=[...s.events].reverse().join("\n");if(events.value!==log&&document.activeElement!==events)events.value=log;
+ $("generation").textContent="Поколение "+(s.generation??0);
+ $("parentInfo").textContent=s.parent?"Родитель: "+s.parent.age+" тактов · "+s.parent.causes.join(", ")+" · "+s.parent.penalty.join("; "):"Первый агент";
+ $("deathCause").textContent=s.vitals.health?"":("Причина гибели: "+(s.death_causes?.join(", ")||"не установлена"));
+ $("offspring").disabled=s.running||s.vitals.health>0;
  drawWorld();graph();history();growthChart();
 }
 async function cmd(obj){if(busy||closed)return;busy=true;try{while(polling)await new Promise(r=>setTimeout(r,25));const r=await fetch("/api/command",{method:"POST",headers:{"Content-Type":"application/json","X-MOD-Lab":"1"},body:JSON.stringify(obj)});const s=await r.json();if(!r.ok)throw Error(s.error);render(s);$("message").textContent="";if(obj.cmd==="shutdown"){closed=true;$("message").textContent="Сохранено. Приложение завершено.";$("state").textContent="Остановлено";}}catch(e){$("message").textContent=e.message;}finally{busy=false;}}
 async function poll(){if(!busy&&!closed){polling=true;try{const r=await fetch("/api/state");if(!r.ok)throw Error("HTTP "+r.status);render(await r.json());}catch(e){$("message").textContent="Нет связи: "+e.message;}finally{polling=false;}}if(!closed)setTimeout(poll,500);}
 document.querySelectorAll("[data-cmd]").forEach(b=>b.onclick=()=>cmd({cmd:b.dataset.cmd}));
+$("copyEvents").onclick=async()=>{if(!state)return;const log=[...state.events].reverse().join("\n");try{await navigator.clipboard.writeText(log);$("message").textContent="Журнал скопирован";}catch(e){const box=$("events");box.value=log;box.focus();box.select();$("message").textContent="Журнал выделен — нажми Ctrl+C";}};
+$("offspring").onclick=()=>{if(state&&!state.vitals.health&&confirm("Сохранить родителя в архиве и создать нового агента с унаследованной сетью?"))cmd({cmd:"offspring",penalize:$("penalize").checked});};
 $("speedApply").onclick=()=>cmd({cmd:"speed",value:Number($("speed").value)});
 $("learning").onchange=()=>cmd({cmd:"learning",enabled:$("learning").checked});
 $("node").oninput=()=>{if(state)graph();};$("reserve").onchange=()=>{if(state)graph();};
