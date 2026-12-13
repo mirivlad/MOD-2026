@@ -47,6 +47,10 @@ with tempfile.TemporaryDirectory() as directory:
     try:
         assert state["tick"] == 0 and not state["running"]
         assert len(state["nodes"]) == 400
+        assert state["stats"]["from_tick"] == 0
+        assert json.loads(get("/api/archives")) == []
+        command({"cmd": "auto_offspring", "enabled": True, "penalize": False})
+        command({"cmd": "renewable", "enabled": True})
         assert b"MOD-2026" in get("/")
         assert b"function render" in get("/app.js")
         assert b".panel" in get("/style.css")
@@ -70,9 +74,33 @@ with tempfile.TemporaryDirectory() as directory:
         stop(p)
     p, restored = start(sys.argv[1], directory)
     try:
-        for key in ["tick", "nodes", "edges", "tiles", "position", "vitals", "learning", "history", "events", "last"]:
+        for key in ["tick", "nodes", "edges", "tiles", "position", "vitals", "learning", "history", "events", "last", "stats", "auto_offspring", "auto_penalty", "renewable"]:
             assert restored[key] == saved[key], key
         assert not restored["running"]
+        command({"cmd": "shutdown"})
+        assert p.wait(timeout=10) == 0
+    finally:
+        stop(p)
+with tempfile.TemporaryDirectory() as directory:
+    p, state = start(sys.argv[1], directory)
+    try:
+        command({"cmd": "auto_offspring", "enabled": True, "penalize": True})
+        command({"cmd": "speed", "value": 200})
+        command({"cmd": "run"})
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            state = json.loads(get("/api/state"))
+            if state["generation"] >= 1:
+                break
+            time.sleep(.15)
+        assert state["generation"] >= 1 and state["running"]
+        rows = json.loads(get("/api/archives"))
+        assert rows
+        archived = json.loads(get("/api/archive/" + rows[-1]["id"]))
+        assert archived["archived"] and not archived["running"]
+        assert archived["tick"] == 228 and archived["vitals"]["health"] == 0
+        assert archived["stats"]["moves"] == 1
+        assert json.loads(get("/api/state"))["generation"] >= 1
         command({"cmd": "shutdown"})
         assert p.wait(timeout=10) == 0
     finally:

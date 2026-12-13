@@ -655,6 +655,9 @@ impl Agent {
         self.world.validate_state()
     }
     pub fn advance(&mut self) -> Result<Tick, Error> {
+        self.advance_with_recovery(false)
+    }
+    pub(crate) fn advance_with_recovery(&mut self, recover: bool) -> Result<Tick, Error> {
         if !self.world.vitals().alive() {
             return Err(Error::InvalidValue);
         }
@@ -663,7 +666,7 @@ impl Agent {
         // No effector selected means a metabolic tick without motor action.
         let outcome = self
             .world
-            .apply(transition.action.unwrap_or(Action::Wait))?;
+            .apply_with_recovery(transition.action.unwrap_or(Action::Wait), recover)?;
         Ok(Tick {
             observation,
             transition,

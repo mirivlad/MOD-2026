@@ -233,6 +233,13 @@ impl World {
     }
     /// One elementary action and one metabolic tick. Dead agents do not advance.
     pub fn apply(&mut self, action: Action) -> Result<Outcome, Error> {
+        self.apply_with_recovery(action, false)
+    }
+    pub(crate) fn apply_with_recovery(
+        &mut self,
+        action: Action,
+        recover: bool,
+    ) -> Result<Outcome, Error> {
         if !self.vitals.alive() {
             return Err(Error::InvalidValue);
         }
@@ -292,6 +299,14 @@ impl World {
         if self.vitals.hydration == 0 {
             self.vitals.health = self.vitals.health.saturating_sub(35);
         }
+        if recover
+            && self.vitals.alive()
+            && self.vitals.energy >= 700
+            && self.vitals.hydration >= 700
+            && self.tile(self.position) != Tile::Hazard
+        {
+            self.vitals.health = self.vitals.health.saturating_add(1).min(Vitals::MAX);
+        }
         let after = self.vitals;
         let diff = |a: u16, b: u16| f64::from(a) - f64::from(b);
         let reward = (diff(after.energy, before.energy)
@@ -350,6 +365,48 @@ pub fn encode(obs: Observation) -> [f64; SENSORS] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_is_opt_in_and_does_not_revive_dead_agents() {
+        let mut w = World::new(
+            1,
+            1,
+            vec![Tile::Empty],
+            Position { x: 0, y: 0 },
+            Vitals {
+                health: 500,
+                ..Vitals::FULL
+            },
+        )
+        .unwrap();
+        assert_eq!(w.apply(Action::Wait).unwrap().after.health, 500);
+        assert_eq!(
+            w.apply_with_recovery(Action::Wait, true)
+                .unwrap()
+                .after
+                .health,
+            501
+        );
+        let mut hazard = World::new(
+            1,
+            1,
+            vec![Tile::Hazard],
+            Position { x: 0, y: 0 },
+            Vitals {
+                health: 1,
+                ..Vitals::FULL
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            hazard
+                .apply_with_recovery(Action::Wait, true)
+                .unwrap()
+                .after
+                .health,
+            0
+        );
+        assert!(hazard.apply_with_recovery(Action::Wait, true).is_err());
+    }
     #[test]
     fn local_observation_hides_remote_cells() {
         let mut tiles = vec![Tile::Empty; 25];

@@ -68,6 +68,15 @@ fn request(mut r: Request, lab: &mut Lab) -> bool {
             include_str!("../web/style.css").into(),
         ),
         (&Method::Get, "/api/state") => json(r, 200, lab.state()),
+        (&Method::Get, "/api/archives") => match lab.archives() {
+            Ok(v) => json(r, 200, v),
+            Err(e) => json(r, 500, serde_json::json!({"error":e})),
+        },
+        (&Method::Get, p) if p.starts_with("/api/archive/") => match lab.archive(&p[13..]) {
+            Ok(v) => json(r, 200, v),
+            Err(e) => json(r, 404, serde_json::json!({"error":e})),
+        },
+
         (&Method::Post, "/api/command") => {
             // Browser requests must be same-origin JSON with a non-simple header.
             if header(&r, "Origin") != Some(ORIGIN)

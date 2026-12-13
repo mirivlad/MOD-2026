@@ -1,6 +1,8 @@
 "use strict";
 const $=id=>document.getElementById(id);
-let state=null,busy=false,polling=false,closed=false,points=[];
+let state=null,busy=false,polling=false,closed=false,points=[],archiveGeneration=null;
+const archiveId=new URLSearchParams(location.hash.slice(1)).get("archive");
+const readOnly=archiveId!==null;
 const groups=["Рецепторы","Мотивация","Ассоциации","Эффекторы","Резерв"],palette=["#5bb7ef","#f0b968","#b99ce9","#56c8b7","#536674"];
 const role=n=>typeof n.role==="string"?n.role:Object.keys(n.role)[0];
 const group=n=>["Receptor","Motivation","Association","Effector","Reserve"].indexOf(role(n));
@@ -16,6 +18,7 @@ function bar(parent,label,v,color){const row=document.createElement("div");row.c
 function drawWorld(){const c=$("world"),ctx=c.getContext("2d"),[w,h]=state.dimensions,s=c.width/w;
  ctx.fillStyle="#101b23";ctx.fillRect(0,0,c.width,c.height);
  state.tiles.forEach((t,i)=>{const x=i%w,y=Math.floor(i/w),k=typeof t==="object"?"Food":t;ctx.fillStyle=({Empty:"#192833",Wall:"#637584",Food:"#90c96d",Water:"#3479a4",Hazard:"#a34f53"})[k];ctx.fillRect(x*s+1,y*s+1,s-2,s-2);if(k==="Food"){ctx.fillStyle="#24422a";ctx.fillRect(x*s+3,y*s+s-5,(s-6)*Math.min(t.Food/1000,1),2);}});
+ if($("heatmap").checked&&state.stats){const visits=state.stats.visits,max=Math.max(1,...visits);visits.forEach((v,i)=>{if(!v)return;ctx.fillStyle="rgba(255,176,77,"+(0.10+0.65*Math.log1p(v)/Math.log1p(max))+")";ctx.fillRect((i%w)*s+1,Math.floor(i/w)*s+1,s-2,s-2);});}
  const p=state.position;ctx.strokeStyle="#79d9ff";ctx.lineWidth=1.5;for(const [dx,dy] of [[0,0],[0,-1],[1,0],[0,1],[-1,0]]){ctx.strokeRect((p.x+dx)*s+2,(p.y+dy)*s+2,s-4,s-4);}
  ctx.fillStyle=state.vitals.health?"#e1faff":"#ff8b87";ctx.beginPath();ctx.arc((p.x+.5)*s,(p.y+.5)*s,s*.29,0,Math.PI*2);ctx.fill();
 }
@@ -42,8 +45,21 @@ function growthChart(){const c=$("growthChart"),ctx=c.getContext("2d"),w=c.width
  const max=Math.max(1,...d.map(v=>v[k]));ctx.strokeStyle=color;ctx.lineWidth=1.6;ctx.beginPath();
  d.forEach((v,i)=>{const x=8+(v.tick-t0)/Math.max(1,t1-t0)*(w-16),y=18+(1-v[k]/max)*(h-28);if(i)ctx.lineTo(x,y);else ctx.moveTo(x,y);});ctx.stroke();ctx.fillStyle=color;ctx.font="11px system-ui";ctx.fillText(k==="edges"?"Связи: "+max:"Ассоциации: "+max,k==="edges"?w/2:8,12);}
 }
+function renderStats(s){
+ const t=s.stats,body=$("actions");body.replaceChildren();
+ $("statCoverage").textContent=t?"Учёт с такта "+t.from_tick+" · наблюдалось "+(s.tick-t.from_tick)+" тактов":"Для этого сохранения статистика действий не собиралась";
+ if(!t){$("statSummary").textContent="Нет данных";return;}
+ const visited=t.visits.filter(v=>v>0).length;
+ $("statSummary").textContent="Без эффектора: "+t.thought_ticks+" · перемещений: "+t.moves+" · клеток: "+visited+" · пищи: "+t.food+" · воды: "+t.water;
+ Object.values(actionNames).forEach((a,i)=>{const row=document.createElement("tr");for(const v of [a,t.attempts[i],t.successes[i],t.attempts[i]-t.successes[i]]){const td=document.createElement("td");td.textContent=v;row.append(td);}body.append(row);});
+}
+async function refreshArchives(){
+ try{const r=await fetch("/api/archives");if(!r.ok)throw Error("HTTP "+r.status);const rows=await r.json();const box=$("archives");box.replaceChildren();$("archiveStatus").textContent="Архивов: "+rows.length+" · длительность жизни в тактах";
+ const max=rows.reduce((m,v)=>Math.max(m,v.age),1);for(const row of rows){const a=document.createElement("a");a.className="archiveRow";a.href="/#archive="+encodeURIComponent(row.id);a.target="_blank";a.rel="noopener";const label=document.createElement("span");label.textContent="Поколение "+row.generation;const track=document.createElement("span");track.className="track";const fill=document.createElement("span");fill.className="fill";fill.style.display="block";fill.style.width=(row.age/max*100)+"%";track.append(fill);const age=document.createElement("span");age.textContent=row.age.toLocaleString("ru-RU");a.append(label,track,age);box.append(a);}
+ }catch(e){$("archiveStatus").textContent="Ошибка архива: "+e.message;}
+}
 function render(s){state=s;$("tick").textContent=s.tick.toLocaleString("ru-RU");$("active").textContent=s.nodes.filter(n=>n.activity>.01).length;$("growth").textContent=s.nodes.filter(n=>role(n)==="Association").length+" / "+s.nodes.filter(n=>role(n)==="Reserve").length;$("edges").textContent=s.edges.length;$("state").textContent=s.running?"● Выполняется":s.vitals.health?"Ⅱ Пауза":"Агент погиб";$("position").textContent="Клетка "+s.position.x+", "+s.position.y;
- $("saved").textContent=s.status+(s.dirty?" · есть несохранённые изменения":"");$("balanced").checked=!!s.balanced_attention;$("balanced").disabled=s.running;$("learning").checked=s.learning;$("learning").disabled=s.running;document.querySelector('[data-cmd="step"]').disabled=s.running||!s.vitals.health;document.querySelector('[data-cmd="run"]').disabled=s.running||!s.vitals.health;$("tile").disabled=s.running;
+ $("saved").textContent=s.status+(s.dirty?" · есть несохранённые изменения":"");$("balanced").checked=!!s.balanced_attention;$("balanced").disabled=s.running;$("learning").checked=s.learning;$("learning").disabled=s.running;document.querySelector('[data-cmd="step"]').disabled=s.running||!s.vitals.health;document.querySelector('[data-cmd="run"]').disabled=s.running||(!s.vitals.health&&!s.auto_offspring);$("tile").disabled=s.running;
  const v=$("vitals");v.replaceChildren();for(const [k,label,color] of [["energy","Энергия","#93d77c"],["hydration","Вода","#5bb7ef"],["stamina","Выносливость","#aab8c5"],["health","Здоровье","#f18a86"]])bar(v,label,s.vitals[k]/1000,color);
  const g=$("groups");g.replaceChildren();for(let i=0;i<4;i++)bar(g,groups[i],(s.last?.transition.group_scores??s.last?.transition.group_means)?.[i]||0,palette[i]);
  const t=s.last?.transition;$("decision").textContent=t?"Выбор: "+(t.selected==null?"нет":name(s.nodes[t.selected],t.selected))+" · действие: "+(actionNames[s.last.outcome.action]||"—")+" · "+JSON.stringify(s.last.outcome.effect):"Ожидание первого такта";
@@ -52,17 +68,29 @@ function render(s){state=s;$("tick").textContent=s.tick.toLocaleString("ru-RU");
  $("parentInfo").textContent=s.parent?"Родитель: "+s.parent.age+" тактов · "+s.parent.causes.join(", ")+" · "+s.parent.penalty.join("; "):"Первый агент";
  $("deathCause").textContent=s.vitals.health?"":("Причина гибели: "+(s.death_causes?.join(", ")||"не установлена"));
  $("offspring").disabled=s.running||s.vitals.health>0;
+ $("autoOffspring").checked=!!s.auto_offspring;$("penalize").checked=s.auto_penalty!==false;$("renewable").checked=!!s.renewable;$("renewable").disabled=s.running;
+ if(readOnly){$("state").textContent="Архив · только чтение";$("liveLink").hidden=false;document.querySelector("nav").hidden=true;for(const id of ["offspring","autoOffspring","penalize","renewable","balanced","learning","tile"]){$(id).disabled=true;}}
+ renderStats(s);
+ if(!readOnly&&archiveGeneration!==s.generation){archiveGeneration=s.generation;refreshArchives();}
  drawWorld();graph();history();growthChart();
 }
-async function cmd(obj){if(busy||closed)return;busy=true;try{while(polling)await new Promise(r=>setTimeout(r,25));const r=await fetch("/api/command",{method:"POST",headers:{"Content-Type":"application/json","X-MOD-Lab":"1"},body:JSON.stringify(obj)});const s=await r.json();if(!r.ok)throw Error(s.error);render(s);$("message").textContent="";if(obj.cmd==="shutdown"){closed=true;$("message").textContent="Сохранено. Приложение завершено.";$("state").textContent="Остановлено";}}catch(e){$("message").textContent=e.message;}finally{busy=false;}}
+async function cmd(obj){if(busy||closed||readOnly)return;busy=true;try{while(polling)await new Promise(r=>setTimeout(r,25));const r=await fetch("/api/command",{method:"POST",headers:{"Content-Type":"application/json","X-MOD-Lab":"1"},body:JSON.stringify(obj)});const s=await r.json();if(!r.ok)throw Error(s.error);render(s);$("message").textContent="";if(obj.cmd==="shutdown"){closed=true;$("message").textContent="Сохранено. Приложение завершено.";$("state").textContent="Остановлено";}}catch(e){$("message").textContent=e.message;}finally{busy=false;}}
 async function poll(){if(!busy&&!closed){polling=true;try{const r=await fetch("/api/state");if(!r.ok)throw Error("HTTP "+r.status);render(await r.json());}catch(e){$("message").textContent="Нет связи: "+e.message;}finally{polling=false;}}if(!closed)setTimeout(poll,500);}
 document.querySelectorAll("[data-cmd]").forEach(b=>b.onclick=()=>cmd({cmd:b.dataset.cmd}));
 $("copyEvents").onclick=async()=>{if(!state)return;const log=[...state.events].reverse().join("\n");try{await navigator.clipboard.writeText(log);$("message").textContent="Журнал скопирован";}catch(e){const box=$("events");box.value=log;box.focus();box.select();$("message").textContent="Журнал выделен — нажми Ctrl+C";}};
 $("offspring").onclick=()=>{if(state&&!state.vitals.health&&confirm("Сохранить родителя в архиве и создать нового агента с унаследованной сетью?"))cmd({cmd:"offspring",penalize:$("penalize").checked});};
+$("heatmap").onchange=()=>{if(state)drawWorld();};
+$("refreshArchives").onclick=refreshArchives;
+$("autoOffspring").onchange=$("penalize").onchange=()=>cmd({cmd:"auto_offspring",enabled:$("autoOffspring").checked,penalize:$("penalize").checked});
+$("renewable").onchange=()=>cmd({cmd:"renewable",enabled:$("renewable").checked});
 $("speedApply").onclick=()=>cmd({cmd:"speed",value:Number($("speed").value)});
 $("balanced").onchange=()=>cmd({cmd:"attention",balanced:$("balanced").checked});
 $("learning").onchange=()=>cmd({cmd:"learning",enabled:$("learning").checked});
 $("node").oninput=()=>{if(state)graph();};$("reserve").onchange=()=>{if(state)graph();};
 $("graph").onclick=e=>{if(!state)return;const c=$("graph"),r=c.getBoundingClientRect(),x=(e.clientX-r.left)*c.width/r.width,y=(e.clientY-r.top)*c.height/r.height;let best=-1,dist=100;points.forEach((p,i)=>{if(!p)return;const d=(p.x-x)**2+(p.y-y)**2;if(d<dist){dist=d;best=i;}});if(best>=0){$("node").value=best;graph();}};
-$("world").onclick=e=>{if(!state)return;const r=$("world").getBoundingClientRect(),[w,h]=state.dimensions,x=Math.floor((e.clientX-r.left)*w/r.width),y=Math.floor((e.clientY-r.top)*h/r.height);if(x<0||y<0||x>=w||y>=h)return;$("cell").textContent=x+","+y+": "+JSON.stringify(state.tiles[y*w+x]);const t=$("tile").value;if(t&&!state.running)cmd({cmd:"tile",x,y,tile:t==="Food"?{Food:1000}:t});};
-poll();
+$("world").onclick=e=>{if(!state)return;const r=$("world").getBoundingClientRect(),[w,h]=state.dimensions,x=Math.floor((e.clientX-r.left)*w/r.width),y=Math.floor((e.clientY-r.top)*h/r.height);if(x<0||y<0||x>=w||y>=h)return;$("cell").textContent=x+","+y+": "+JSON.stringify(state.tiles[y*w+x]);const t=$("tile").value;if(t&&!state.running&&!readOnly)cmd({cmd:"tile",x,y,tile:t==="Food"?{Food:1000}:t});};
+if(readOnly){
+ document.querySelector("nav").hidden=true;$("liveLink").hidden=false;
+ fetch("/api/archive/"+encodeURIComponent(archiveId)).then(async r=>{const s=await r.json();if(!r.ok)throw Error(s.error);render(s);}).catch(e=>{$("message").textContent="Архив недоступен: "+e.message;});
+ refreshArchives();
+}else{poll();}

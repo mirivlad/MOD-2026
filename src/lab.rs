@@ -2,7 +2,7 @@
 use crate::{
     Edge, Error, checkpoint,
     classic::{self, Need, Node, Role},
-    world::{Action, Position, Tile, Vitals, World},
+    world::{Action, Effect, Position, Tile, Vitals, World},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -24,6 +24,55 @@ pub struct Sample {
     associations: usize,
     edges: usize,
 }
+const FOOD_SITES: [(usize, usize); 6] = [(12, 11), (4, 5), (18, 4), (18, 19), (5, 18), (9, 9)];
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Statistics {
+    from_tick: u64,
+    attempts: [u64; 8],
+    successes: [u64; 8],
+    thought_ticks: u64,
+    food: u64,
+    water: u64,
+    moves: u64,
+    visits: Vec<u64>,
+}
+impl Statistics {
+    fn new(tick: u64, p: Position) -> Self {
+        let mut visits = vec![0; 576];
+        visits[p.y * 24 + p.x] = 1;
+        Self {
+            from_tick: tick,
+            attempts: [0; 8],
+            successes: [0; 8],
+            thought_ticks: 0,
+            food: 0,
+            water: 0,
+            moves: 0,
+            visits,
+        }
+    }
+    fn record(&mut self, t: &classic::Tick) {
+        if t.transition.action.is_none() {
+            self.thought_ticks += 1;
+        } else {
+            let i = t.outcome.action.index();
+            self.attempts[i] += 1;
+            if !matches!(
+                t.outcome.effect,
+                Effect::Blocked | Effect::Unavailable | Effect::Ate(0) | Effect::Drank(0)
+            ) {
+                self.successes[i] += 1;
+            }
+        }
+        match t.outcome.effect {
+            Effect::Moved => self.moves += 1,
+            Effect::Ate(n) => self.food += u64::from(n),
+            Effect::Drank(n) => self.water += u64::from(n),
+            _ => {}
+        }
+        self.visits[t.outcome.position.y * 24 + t.outcome.position.x] += 1;
+    }
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Saved {
     agent: classic::Agent,
@@ -34,6 +83,17 @@ struct Saved {
     generation: u64,
     #[serde(default)]
     parent: Option<Parent>,
+    #[serde(default)]
+    stats: Option<Statistics>,
+    #[serde(default)]
+    auto_offspring: bool,
+    #[serde(default = "default_penalty")]
+    auto_penalty: bool,
+    #[serde(default)]
+    renewable: bool,
+}
+fn default_penalty() -> bool {
+    true
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Parent {
@@ -51,6 +111,11 @@ impl Saved {
         if n > 400
             || self.agent.network().config().max_edges > 2000
             || self.agent.world().dimensions() != (24, 24)
+            || self.stats.as_ref().is_some_and(|s| {
+                s.visits.len() != 576
+                    || s.from_tick > tick
+                    || s.attempts.iter().zip(s.successes).any(|(a, b)| b > *a)
+            })
             || self.history.len() > 300
             || self.events.len() > 100
             || self.last.as_ref().is_some_and(|t| {
@@ -118,7 +183,7 @@ fn initial(seed: u64) -> Result<Saved, Error> {
             }
         }
     }
-    for (x, y) in [(12, 11), (4, 5), (18, 4), (18, 19), (5, 18), (9, 9)] {
+    for (x, y) in FOOD_SITES {
         tiles[y * 24 + x] = Tile::Food(1000);
     }
     for (x, y) in [(13, 12), (4, 18), (19, 5), (18, 18)] {
@@ -145,6 +210,10 @@ fn initial(seed: u64) -> Result<Saved, Error> {
         events: VecDeque::new(),
         generation: 0,
         parent: None,
+        stats: Some(Statistics::new(0, Position { x: 12, y: 12 })),
+        auto_offspring: false,
+        auto_penalty: true,
+        renewable: false,
     })
 }
 fn disk_usage(dir: &Path) -> Result<u64, String> {
@@ -266,7 +335,36 @@ impl Lab {
             self.running = false;
             return Err("Агент погиб. Состояние сохранено для исследования.".into());
         }
-        let t = self.saved.agent.advance().map_err(|e| format!("{e:?}"))?;
+        let was_running = self.running;
+        let stats = self.saved.stats.get_or_insert_with(|| {
+            Statistics::new(
+                self.saved.agent.network().tick(),
+                self.saved.agent.world().position(),
+            )
+        });
+        let t = self
+            .saved
+            .agent
+            .advance_with_recovery(self.saved.renewable)
+            .map_err(|e| format!("{e:?}"))?;
+        stats.record(&t);
+        if self.saved.renewable && t.transition.tick % 10 == 0 && t.outcome.after.alive() {
+            for (x, y) in FOOD_SITES {
+                let p = Position { x, y };
+                let tile = self.saved.agent.world().tiles()[y * 24 + x];
+                let amount = match tile {
+                    Tile::Empty => 0,
+                    Tile::Food(n) => n,
+                    _ => continue,
+                };
+                if amount < 1000 {
+                    self.saved
+                        .agent
+                        .set_tile(p, Tile::Food((amount + 10).min(1000)))
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+            }
+        }
         if let Some(e) = &t.transition.reserve_event {
             self.event(format!("{e:?}"));
         }
@@ -295,8 +393,22 @@ impl Lab {
         self.dirty = true;
         if !alive {
             self.running = false;
-            self.event("Агент погиб; эксперимент остановлен".into());
+            self.event(format!(
+                "Агент погиб; причина: {}",
+                death_context(&self.saved)
+                    .iter()
+                    .map(|(s, _)| *s)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
             self.save()?;
+            if was_running && self.saved.auto_offspring {
+                if let Err(e) = self.offspring(self.saved.auto_penalty) {
+                    self.status = e.clone();
+                    return Err(e);
+                }
+                self.running = true;
+            }
         }
         Ok(())
     }
@@ -380,6 +492,9 @@ impl Lab {
         }
         child.agent = classic::Agent::new(network, child.agent.world().clone());
         child.generation = generation;
+        child.auto_offspring = self.saved.auto_offspring;
+        child.auto_penalty = self.saved.auto_penalty;
+        child.renewable = self.saved.renewable;
         let causes: Vec<String> = if contexts.is_empty() {
             vec!["Причина не определена".into()]
         } else {
@@ -449,7 +564,11 @@ impl Lab {
         match cmd {
             Command::Run => {
                 if !self.saved.agent.world().vitals().alive() {
-                    return Err("Агент погиб".into());
+                    if self.saved.auto_offspring {
+                        self.offspring(self.saved.auto_penalty)?;
+                    } else {
+                        return Err("Агент погиб".into());
+                    }
                 }
                 self.running = true;
             }
@@ -518,6 +637,23 @@ impl Lab {
                 self.dirty = true;
                 self.save()?;
             }
+            Command::AutoOffspring { enabled, penalize } => {
+                self.saved.auto_offspring = enabled;
+                self.saved.auto_penalty = penalize;
+                self.event(format!("Автопотомок: {enabled}; штраф: {penalize}"));
+                self.dirty = true;
+                self.save()?;
+            }
+            Command::Renewable { enabled } => {
+                if self.running {
+                    return Err("Сначала пауза".into());
+                }
+                self.save()?;
+                self.saved.renewable = enabled;
+                self.event(format!("Возобновляемая среда: {enabled}"));
+                self.dirty = true;
+                self.save()?;
+            }
             Command::Offspring { penalize } => self.offspring(penalize)?,
             Command::Shutdown => {
                 self.running = false;
@@ -527,17 +663,111 @@ impl Lab {
         }
         Ok(false)
     }
+    pub fn archives(&self) -> Result<serde_json::Value, String> {
+        let root = self.dir.join("lineage");
+        let mut rows = Vec::new();
+        if !root.exists() {
+            return Ok(serde_json::json!([]));
+        }
+        for e in fs::read_dir(root).map_err(|e| e.to_string())? {
+            let e = e.map_err(|e| e.to_string())?;
+            if !e.file_type().map_err(|e| e.to_string())?.is_dir() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some((generation, age)) = archive_label(&name)
+                && !checkpoint::entries(&e.path())
+                    .map_err(|e| e.to_string())?
+                    .is_empty()
+            {
+                rows.push((generation, age, name));
+            }
+        }
+        rows.sort_by(|a, b| b.cmp(a));
+        Ok(serde_json::json!(rows.into_iter().map(|(generation,age,id)|serde_json::json!({"generation":generation,"age":age,"id":id})).collect::<Vec<_>>()))
+    }
+    pub fn archive(&self, id: &str) -> Result<serde_json::Value, String> {
+        if archive_label(id).is_none() {
+            return Err("Неверный ID архива".into());
+        }
+        let dir = self.dir.join("lineage").join(id);
+        if !fs::symlink_metadata(&dir)
+            .map_err(|e| e.to_string())?
+            .file_type()
+            .is_dir()
+        {
+            return Err("Архив не найден".into());
+        }
+        for (_, path) in checkpoint::entries(&dir)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .rev()
+        {
+            if !fs::symlink_metadata(&path)
+                .map_err(|e| e.to_string())?
+                .file_type()
+                .is_file()
+            {
+                continue;
+            }
+            let saved: Saved =
+                checkpoint::load_version(&path, MAX_FILE, VERSION).map_err(|e| e.to_string())?;
+            saved.validate()?;
+            return Ok(state_json(
+                &saved,
+                false,
+                0,
+                false,
+                "Архив · только чтение",
+                true,
+            ));
+        }
+        Err("Архив пуст".into())
+    }
     pub fn state(&self) -> serde_json::Value {
-        let a = &self.saved.agent;
-        let n = a.network();
-        let w = a.world();
-        serde_json::json!({"tick":n.tick(),"running":self.running,"speed":self.speed,"status":self.status,
-            "nodes":n.nodes(),"edges":n.edges(),"learning":n.config().plasticity,"last":self.saved.last,
-            "dimensions":w.dimensions(),"tiles":w.tiles(),"position":w.position(),"vitals":w.vitals(),
-            "history":self.saved.history,"events":self.saved.events,"dirty":self.dirty,
-            "balanced_attention":n.config().balanced_attention,"generation":self.saved.generation,"parent":self.saved.parent,"death_causes":death_context(&self.saved).iter().map(|(s,_)|*s).collect::<Vec<_>>()})
+        state_json(
+            &self.saved,
+            self.running,
+            self.speed,
+            self.dirty,
+            &self.status,
+            false,
+        )
     }
 }
+fn archive_label(id: &str) -> Option<(u64, u64)> {
+    let (generation, rest) = id.strip_prefix("generation-")?.split_once("-age-")?;
+    let (age, seq) = rest.split_once('-')?;
+    if [generation, age, seq]
+        .iter()
+        .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    seq.parse::<u64>().ok()?;
+    Some((generation.parse().ok()?, age.parse().ok()?))
+}
+fn state_json(
+    saved: &Saved,
+    running: bool,
+    speed: u32,
+    dirty: bool,
+    status: &str,
+    archived: bool,
+) -> serde_json::Value {
+    let a = &saved.agent;
+    let n = a.network();
+    let w = a.world();
+    serde_json::json!({"tick":n.tick(),"running":running,"speed":speed,"status":status,
+        "nodes":n.nodes(),"edges":n.edges(),"learning":n.config().plasticity,"last":saved.last,
+        "dimensions":w.dimensions(),"tiles":w.tiles(),"position":w.position(),"vitals":w.vitals(),
+        "history":saved.history,"events":saved.events,"dirty":dirty,
+        "balanced_attention":n.config().balanced_attention,"generation":saved.generation,"parent":saved.parent,
+        "death_causes":death_context(saved).iter().map(|(s,_)|*s).collect::<Vec<_>>(),
+        "stats":saved.stats,"auto_offspring":saved.auto_offspring,"auto_penalty":saved.auto_penalty,
+        "renewable":saved.renewable,"archived":archived})
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
@@ -549,6 +779,8 @@ pub enum Command {
     Learning { enabled: bool },
     Tile { x: usize, y: usize, tile: Tile },
     Attention { balanced: bool },
+    AutoOffspring { enabled: bool, penalize: bool },
+    Renewable { enabled: bool },
     Offspring { penalize: bool },
     Shutdown,
 }
@@ -754,6 +986,110 @@ mod tests {
                 s.agent.world().position()
             );
         }
+    }
+    #[test]
+    fn auto_generations_archive_and_resume_without_browser() {
+        let dir = std::env::temp_dir().join(format!(
+            "mod2026-auto-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut lab = Lab::open(&dir).unwrap();
+        lab.command(Command::AutoOffspring {
+            enabled: true,
+            penalize: true,
+        })
+        .unwrap();
+        lab.command(Command::Run).unwrap();
+        for _ in 0..800 {
+            if lab.saved.generation >= 2 {
+                break;
+            }
+            lab.step().unwrap();
+        }
+        assert_eq!(lab.saved.generation, 2);
+        assert!(lab.running());
+        assert_eq!(lab.saved.agent.network().tick(), 0);
+        let rows = lab.archives().unwrap();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let snap = lab.archive(row["id"].as_str().unwrap()).unwrap();
+            assert_eq!(snap["archived"], true);
+            assert_eq!(snap["running"], false);
+            assert_eq!(snap["vitals"]["health"], 0);
+            let stats = &snap["stats"];
+            let attempts = stats["attempts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n.as_u64().unwrap())
+                .sum::<u64>();
+            assert_eq!(
+                attempts + stats["thought_ticks"].as_u64().unwrap(),
+                snap["tick"].as_u64().unwrap()
+            );
+            assert_eq!(
+                stats["visits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| n.as_u64().unwrap())
+                    .sum::<u64>(),
+                snap["tick"].as_u64().unwrap() + 1
+            );
+        }
+        assert!(lab.archive("../").is_err());
+        assert_eq!(lab.saved.generation, 2);
+        lab.command(Command::Pause).unwrap();
+        let restored = Lab::open(&dir).unwrap();
+        assert!(restored.saved.auto_offspring);
+        assert!(!restored.running());
+        assert_eq!(restored.saved, lab.saved);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn legacy_snapshot_marks_missing_stats() {
+        let mut value = serde_json::to_value(initial(42).unwrap()).unwrap();
+        for field in ["stats", "auto_offspring", "auto_penalty", "renewable"] {
+            value.as_object_mut().unwrap().remove(field);
+        }
+        let s: Saved = serde_json::from_value(value).unwrap();
+        assert!(s.stats.is_none());
+        assert!(!s.auto_offspring);
+        assert!(s.auto_penalty);
+        assert!(!s.renewable);
+    }
+    #[test]
+    fn renewable_food_grows_only_in_enabled_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "mod2026-renew-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut lab = Lab::open(&dir).unwrap();
+        lab.command(Command::Tile {
+            x: 4,
+            y: 5,
+            tile: Tile::Empty,
+        })
+        .unwrap();
+        for _ in 0..10 {
+            lab.step().unwrap();
+        }
+        assert_eq!(lab.saved.agent.world().tiles()[5 * 24 + 4], Tile::Empty);
+        lab.command(Command::Renewable { enabled: true }).unwrap();
+        for _ in 0..10 {
+            lab.step().unwrap();
+        }
+        assert_eq!(lab.saved.agent.world().tiles()[5 * 24 + 4], Tile::Food(10));
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn snapshot_replays_c0() {
