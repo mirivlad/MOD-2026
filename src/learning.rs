@@ -2,7 +2,7 @@
 use crate::{Edge, Error, Params, Step, step, unit};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Learning {
     pub weights: bool,
     pub links: bool,
@@ -17,7 +17,7 @@ pub struct Learning {
     pub repetitions: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Birth {
     pub tick: u64,
     pub parents: Vec<usize>,
@@ -32,7 +32,8 @@ pub struct Report {
     pub born: Option<(usize, Birth)>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "NetworkState")]
 pub struct Network {
     tick: u64,
     activity: Vec<f64>,
@@ -41,6 +42,37 @@ pub struct Network {
     patterns: BTreeSet<Vec<usize>>,
     pending: Vec<usize>,
     repeats: u32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkState {
+    tick: u64,
+    activity: Vec<f64>,
+    edges: Vec<Edge>,
+    births: BTreeMap<usize, Birth>,
+    patterns: BTreeSet<Vec<usize>>,
+    pending: Vec<usize>,
+    repeats: u32,
+}
+
+impl TryFrom<NetworkState> for Network {
+    type Error = &'static str;
+    fn try_from(s: NetworkState) -> Result<Self, Self::Error> {
+        let value = Self {
+            tick: s.tick,
+            activity: s.activity,
+            edges: s.edges,
+            births: s.births,
+            patterns: s.patterns,
+            pending: s.pending,
+            repeats: s.repeats,
+        };
+        value
+            .validate_state()
+            .map_err(|_| "invalid network state")?;
+        Ok(value)
+    }
 }
 
 impl Learning {
@@ -62,6 +94,58 @@ impl Learning {
 }
 
 impl Network {
+    pub(crate) fn validate_state(&self) -> Result<(), Error> {
+        let n = self.activity.len();
+        if n == 0
+            || !self.activity.iter().copied().all(unit)
+            || self.births.len() >= n
+            || self
+                .edges
+                .iter()
+                .any(|e| e.from >= n || e.to >= n || !e.weight.is_finite() || e.weight.abs() > 1.0)
+            || self
+                .edges
+                .windows(2)
+                .any(|w| (w[0].from, w[0].to) >= (w[1].from, w[1].to))
+        {
+            return Err(Error::InvalidValue);
+        }
+        let valid_pattern = |p: &[usize], limit: usize| {
+            (2..=64).contains(&p.len())
+                && p.iter().all(|i| *i < limit)
+                && p.windows(2).all(|w| w[0] < w[1])
+        };
+        let mut last_tick = 0;
+        let start = n - self.births.len();
+        for (offset, (&id, birth)) in self.births.iter().enumerate() {
+            if id != start + offset
+                || birth.tick <= last_tick
+                || birth.tick > self.tick
+                || !valid_pattern(&birth.parents, id)
+                || !self.patterns.contains(&birth.parents)
+            {
+                return Err(Error::InvalidValue);
+            }
+            last_tick = birth.tick;
+        }
+        if self.patterns.len() != self.births.len()
+            || self
+                .births
+                .values()
+                .map(|b| &b.parents)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != self.patterns.len()
+            || (self.pending.is_empty() != (self.repeats == 0))
+            || (!self.pending.is_empty()
+                && (!valid_pattern(&self.pending, n) || self.patterns.contains(&self.pending)))
+            || u64::from(self.repeats) > self.tick
+        {
+            return Err(Error::InvalidValue);
+        }
+        Ok(())
+    }
+
     pub fn new(activity: Vec<f64>, mut edges: Vec<Edge>) -> Result<Self, Error> {
         if activity.is_empty() || !activity.iter().copied().all(unit) {
             return Err(Error::InvalidValue);

@@ -1,7 +1,7 @@
 //! H2 virtual environment. No external-world capabilities.
 use crate::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Tile {
     Empty,
     Wall,
@@ -10,13 +10,13 @@ pub enum Tile {
     Hazard,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Position {
     pub x: usize,
     pub y: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(usize)]
 pub enum Action {
     Wait,
@@ -44,7 +44,7 @@ impl Action {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Vitals {
     pub energy: u16,
     pub hydration: u16,
@@ -98,7 +98,8 @@ pub struct Outcome {
     pub reward: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "WorldState")]
 pub struct World {
     width: usize,
     height: usize,
@@ -107,7 +108,49 @@ pub struct World {
     vitals: Vitals,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorldState {
+    width: usize,
+    height: usize,
+    tiles: Vec<Tile>,
+    position: Position,
+    vitals: Vitals,
+}
+
+impl TryFrom<WorldState> for World {
+    type Error = &'static str;
+    fn try_from(s: WorldState) -> Result<Self, Self::Error> {
+        let value = Self {
+            width: s.width,
+            height: s.height,
+            tiles: s.tiles,
+            position: s.position,
+            vitals: s.vitals,
+        };
+        value.validate_state().map_err(|_| "invalid world state")?;
+        Ok(value)
+    }
+}
+
 impl World {
+    pub(crate) fn validate_state(&self) -> Result<(), Error> {
+        if self.width == 0
+            || self.height == 0
+            || self.width > 512
+            || self.height > 512
+            || self.width.checked_mul(self.height) != Some(self.tiles.len())
+            || self.position.x >= self.width
+            || self.position.y >= self.height
+            || !self.vitals.valid()
+            || self.tiles.iter().any(|t| matches!(t, Tile::Food(0)))
+            || self.tile(self.position) == Tile::Wall
+        {
+            return Err(Error::InvalidValue);
+        }
+        Ok(())
+    }
+
     pub fn new(
         width: usize,
         height: usize,

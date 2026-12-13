@@ -8,7 +8,7 @@ pub const SENSORS: usize = 30;
 const ACTIONS: usize = Action::ALL.len();
 const WEIGHT_LIMIT: f64 = 10.0;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Config {
     pub network: Params,
     pub structural: Learning,
@@ -65,14 +65,15 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Pending {
     features: Vec<f64>,
     action: Action,
     reward: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "AgentState")]
 pub struct Agent {
     network: Network,
     world: World,
@@ -81,6 +82,35 @@ pub struct Agent {
     readout: Vec<[f64; ACTIONS]>,
     pending: Option<Pending>,
     total_reward: f64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentState {
+    network: Network,
+    world: World,
+    config: Config,
+    rng: u64,
+    readout: Vec<[f64; ACTIONS]>,
+    pending: Option<Pending>,
+    total_reward: f64,
+}
+
+impl TryFrom<AgentState> for Agent {
+    type Error = &'static str;
+    fn try_from(s: AgentState) -> Result<Self, Self::Error> {
+        let value = Self {
+            network: s.network,
+            world: s.world,
+            config: s.config,
+            rng: s.rng,
+            readout: s.readout,
+            pending: s.pending,
+            total_reward: s.total_reward,
+        };
+        value.validate_state().map_err(|_| "invalid agent state")?;
+        Ok(value)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -164,6 +194,41 @@ fn random(state: &mut u64) -> u64 {
 }
 
 impl Agent {
+    pub(crate) fn validate_state(&self) -> Result<(), Error> {
+        self.world.validate_state()?;
+        self.network.validate_state()?;
+        self.config.validate(&self.network)?;
+        let n = self.network.activity().len();
+        if n < SENSORS
+            || n - self.network.births().len() != SENSORS
+            || self.readout.len() != n
+            || self
+                .readout
+                .iter()
+                .flatten()
+                .any(|w| !w.is_finite() || w.abs() > WEIGHT_LIMIT)
+            || !self.total_reward.is_finite()
+            || self.total_reward.abs() > self.network.tick() as f64 + 1e-8
+        {
+            return Err(Error::InvalidValue);
+        }
+        if let Some(p) = &self.pending
+            && (!self.config.learn_actions
+                || !self.world.vitals().alive()
+                || self.network.tick() == 0
+                || p.features.len() < SENSORS
+                || p.features.len() > n
+                || !p.features.iter().copied().all(unit)
+                || p.features[29] <= 0.0
+                || (p.features.iter().sum::<f64>() - 1.0).abs() > 1e-8
+                || !p.reward.is_finite()
+                || p.reward.abs() > 1.0)
+        {
+            return Err(Error::InvalidValue);
+        }
+        Ok(())
+    }
+
     pub fn new(world: World, seed: u64, config: Config) -> Result<Self, Error> {
         let network = Network::new(vec![0.0; SENSORS], vec![])?;
         config.validate(&network)?;
