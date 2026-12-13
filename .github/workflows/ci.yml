@@ -6,7 +6,13 @@ jobs:
   test:
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            binary: target/release/mod2026
+          - os: windows-latest
+            target: windows-x86_64
+            binary: target/release/mod2026.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -14,3 +20,43 @@ jobs:
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
+      - run: node --check web/app.js
+      - run: cargo +stable build --release --locked
+      - run: python tests/smoke.py ${{ matrix.binary }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MOD-2026-${{ matrix.target }}
+          path: |
+            ${{ matrix.binary }}
+            LICENSE
+            README.md
+            docs/lab.md
+          if-no-files-found: error
+  prerelease:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+      - name: Package tested binaries
+        run: |
+          cd packages
+          for name in MOD-2026-*; do
+            binary=$(find "$name" -type f \( -name mod2026 -o -name mod2026.exe \) -print -quit)
+            mkdir -p "dist/$name"
+            cp "$binary" "dist/$name/"
+            cp "$name/LICENSE" "$name/README.md" "dist/$name/"
+            cp "$name/docs/lab.md" "dist/$name/"
+            chmod +x "dist/$name/"mod2026*
+            (cd dist && zip -r "../../$name.zip" "$name")
+          done
+          cd ..
+          sha256sum MOD-2026-*.zip > SHA256SUMS
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" MOD-2026-*.zip SHA256SUMS --repo "${{ github.repository }}" --prerelease --verify-tag --title "MOD-2026 ${{ github.ref_name }} · C0 laboratory" --notes "First interactive C0 research preview. Starts paused, local-only. See lab.md for instructions and current limitations."

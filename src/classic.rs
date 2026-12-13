@@ -5,14 +5,14 @@ use crate::{Edge, Error, unit};
 use std::collections::BTreeSet;
 
 const GROUPS: usize = 4;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Need {
     Energy,
     Water,
     Stamina,
     Health,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Role {
     Receptor(usize),
     Motivation(Need),
@@ -38,7 +38,7 @@ impl Role {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Node {
     pub role: Role,
     pub activity: f64,
@@ -53,7 +53,7 @@ impl Node {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Config {
     pub retention: f64,
     pub local_boost: f64,
@@ -121,19 +121,19 @@ impl Config {
         Ok(())
     }
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Probe {
     node: usize,
     parents: Vec<usize>,
     started: u64,
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ReserveEvent {
     Started { node: usize, parents: Vec<usize> },
     Consolidated { node: usize, parents: Vec<usize> },
     Expired { node: usize },
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Transition {
     pub tick: u64,
     pub preliminary: Vec<f64>,
@@ -146,7 +146,8 @@ pub struct Transition {
     pub reserve_event: Option<ReserveEvent>,
     pub new_link: Option<Edge>,
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "NetworkState")]
 pub struct Network {
     nodes: Vec<Node>,
     edges: Vec<Edge>,
@@ -156,6 +157,34 @@ pub struct Network {
     probe: Option<Probe>,
     patterns: BTreeSet<Vec<usize>>,
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkState {
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+    config: Config,
+    tick: u64,
+    rng: u64,
+    probe: Option<Probe>,
+    patterns: BTreeSet<Vec<usize>>,
+}
+impl TryFrom<NetworkState> for Network {
+    type Error = &'static str;
+    fn try_from(s: NetworkState) -> Result<Self, Self::Error> {
+        let n = Self {
+            nodes: s.nodes,
+            edges: s.edges,
+            config: s.config,
+            tick: s.tick,
+            rng: s.rng,
+            probe: s.probe,
+            patterns: s.patterns,
+        };
+        n.validate_state().map_err(|_| "invalid C0 network")?;
+        Ok(n)
+    }
+}
+
 fn draw(rng: &mut u64) -> f64 {
     *rng = rng.wrapping_add(0x9e3779b97f4a7c15);
     let mut z = *rng;
@@ -165,6 +194,73 @@ fn draw(rng: &mut u64) -> f64 {
     (z >> 11) as f64 / (1_u64 << 53) as f64
 }
 impl Network {
+    pub(crate) fn validate_state(&self) -> Result<(), Error> {
+        self.config.validate()?;
+        let n = self.nodes.len();
+        if n == 0
+            || self.edges.len() > self.config.max_edges
+            || self.nodes.iter().any(|v| {
+                !unit(v.activity)
+                    || !unit(v.fatigue)
+                    || matches!(v.role,Role::Receptor(i) if i>=30 || (25..29).contains(&i))
+            })
+            || self
+                .edges
+                .windows(2)
+                .any(|w| (w[0].from, w[0].to) >= (w[1].from, w[1].to))
+        {
+            return Err(Error::InvalidValue);
+        }
+        let valid_parents = |p: &[usize]| {
+            (2..=8).contains(&p.len())
+                && p.windows(2).all(|w| w[0] < w[1])
+                && p.iter()
+                    .all(|&i| i < n && self.nodes[i].role != Role::Reserve)
+        };
+        if self.patterns.iter().any(|p| !valid_parents(p)) {
+            return Err(Error::InvalidValue);
+        }
+        if let Some(p) = &self.probe
+            && (p.node >= n
+                || self.nodes[p.node].role != Role::Reserve
+                || p.started == 0
+                || p.started > self.tick
+                || !valid_parents(&p.parents)
+                || self.patterns.contains(&p.parents)
+                || p.parents.iter().any(|&i| {
+                    self.edges
+                        .binary_search_by_key(&(i, p.node), |e| (e.from, e.to))
+                        .is_err()
+                }))
+        {
+            return Err(Error::InvalidValue);
+        }
+        for e in &self.edges {
+            if e.from >= n
+                || e.to >= n
+                || !e.weight.is_finite()
+                || e.weight.abs() > 1.0
+                || self.nodes[e.from].role == Role::Reserve
+                || (self.nodes[e.to].role == Role::Reserve
+                    && !self
+                        .probe
+                        .as_ref()
+                        .is_some_and(|p| p.node == e.to && p.parents.contains(&e.from)))
+            {
+                return Err(Error::InvalidEdge);
+            }
+        }
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.role == Role::Reserve
+                && (node.fatigue != 0.0
+                    || (node.activity != 0.0 && self.probe.as_ref().is_none_or(|p| p.node != i)))
+            {
+                return Err(Error::InvalidValue);
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(
         nodes: Vec<Node>,
         mut edges: Vec<Edge>,
@@ -431,12 +527,12 @@ impl Network {
         })
     }
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Agent {
     network: Network,
     world: World,
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Tick {
     pub observation: Observation,
     pub transition: Transition,
@@ -451,6 +547,20 @@ impl Agent {
     }
     pub fn world(&self) -> &World {
         &self.world
+    }
+    pub fn set_config(&mut self, c: Config) -> Result<(), Error> {
+        self.network.set_config(c)
+    }
+    pub fn set_tile(
+        &mut self,
+        p: crate::world::Position,
+        t: crate::world::Tile,
+    ) -> Result<(), Error> {
+        self.world.set_tile(p, t)
+    }
+    pub(crate) fn validate_state(&self) -> Result<(), Error> {
+        self.network.validate_state()?;
+        self.world.validate_state()
     }
     pub fn advance(&mut self) -> Result<Tick, Error> {
         if !self.world.vitals().alive() {

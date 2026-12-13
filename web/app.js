@@ -1,0 +1,61 @@
+"use strict";
+const $=id=>document.getElementById(id);
+let state=null,busy=false,polling=false,closed=false,points=[];
+const groups=["Рецепторы","Мотивация","Ассоциации","Эффекторы","Резерв"],palette=["#5bb7ef","#f0b968","#b99ce9","#56c8b7","#536674"];
+const role=n=>typeof n.role==="string"?n.role:Object.keys(n.role)[0];
+const group=n=>["Receptor","Motivation","Association","Effector","Reserve"].indexOf(role(n));
+const actionNames={Wait:"ожидание",North:"север",East:"восток",South:"юг",West:"запад",Eat:"еда",Drink:"питьё",Rest:"отдых"};
+const kinds=["пусто","стена","пища","вода","опасность"];
+const dirs=["под агентом","север","восток","юг","запад"];
+function name(n,i){
+ const r=role(n);if(r==="Receptor"){let k=n.role.Receptor;return k===29?"Постоянный сигнал":dirs[Math.floor(k/5)]+" · "+kinds[k%5];}
+ if(r==="Motivation")return ({Energy:"Голод",Water:"Жажда",Stamina:"Усталость",Health:"Повреждение"})[n.role.Motivation];
+ if(r==="Effector")return actionNames[n.role.Effector];return (r==="Reserve"?"Резерв":"Ассоциация")+" #"+i;
+}
+function bar(parent,label,v,color){const row=document.createElement("div");row.className="bar";const a=document.createElement("span");a.textContent=label;const track=document.createElement("div");track.className="track";const fill=document.createElement("div");fill.className="fill";fill.style.width=Math.max(0,Math.min(100,v*100))+"%";fill.style.background=color;track.append(fill);const b=document.createElement("span");b.textContent=(v*100).toFixed(0)+"%";row.append(a,track,b);parent.append(row);}
+function drawWorld(){const c=$("world"),ctx=c.getContext("2d"),[w,h]=state.dimensions,s=c.width/w;
+ ctx.fillStyle="#101b23";ctx.fillRect(0,0,c.width,c.height);
+ state.tiles.forEach((t,i)=>{const x=i%w,y=Math.floor(i/w),k=typeof t==="object"?"Food":t;ctx.fillStyle=({Empty:"#192833",Wall:"#637584",Food:"#90c96d",Water:"#3479a4",Hazard:"#a34f53"})[k];ctx.fillRect(x*s+1,y*s+1,s-2,s-2);if(k==="Food"){ctx.fillStyle="#24422a";ctx.fillRect(x*s+3,y*s+s-5,(s-6)*Math.min(t.Food/1000,1),2);}});
+ const p=state.position;ctx.strokeStyle="#79d9ff";ctx.lineWidth=1.5;for(const [dx,dy] of [[0,0],[0,-1],[1,0],[0,1],[-1,0]]){ctx.strokeRect((p.x+dx)*s+2,(p.y+dy)*s+2,s-4,s-4);}
+ ctx.fillStyle=state.vitals.health?"#e1faff":"#ff8b87";ctx.beginPath();ctx.arc((p.x+.5)*s,(p.y+.5)*s,s*.29,0,Math.PI*2);ctx.fill();
+}
+function graph(){const c=$("graph"),ctx=c.getContext("2d"),w=c.width,h=c.height,selected=Number($("node").value),winner=state.last?.transition.selected;
+ ctx.clearRect(0,0,w,h);points=Array(state.nodes.length).fill(null);
+ for(let g=0;g<5;g++){const ns=state.nodes.map((n,i)=>[n,i]).filter(([n,i])=>group(n)===g&&(g!==4||$("reserve").checked||i===selected||n.activity>0));
+ const x0=12+g*w/5;ctx.fillStyle=palette[g];ctx.font="12px system-ui";ctx.fillText(groups[g],x0,20);
+ const cols=Math.max(1,Math.ceil(Math.sqrt(ns.length/3))),rows=Math.max(1,Math.ceil(ns.length/cols));
+ ns.forEach(([n,i],j)=>{points[i]={x:x0+7+(j%cols)*(w/5-25)/Math.max(1,cols-1),y:42+Math.floor(j/cols)*(h-65)/Math.max(1,rows-1),r:Math.max(2,Math.min(8,150/Math.max(1,rows)))};});}
+ for(const e of state.edges){const a=points[e.from],b=points[e.to];if(!a||!b)continue;const focus=e.from===selected||e.to===selected;ctx.strokeStyle=e.weight<0?"#f18a86":"#56c8b7";ctx.globalAlpha=focus?.9:.12+Math.abs(e.weight)*.25;ctx.lineWidth=focus?1.8:0.6;ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();}
+ ctx.globalAlpha=1;state.nodes.forEach((n,i)=>{const p=points[i];if(!p)return;ctx.fillStyle=palette[group(n)]||"#aaa";ctx.globalAlpha=.3+.7*n.activity;ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,Math.PI*2);ctx.fill();ctx.globalAlpha=1;if(i===winner||i===selected){ctx.strokeStyle=i===winner?"#fff0aa":"#ffffff";ctx.lineWidth=1.5;ctx.beginPath();ctx.arc(p.x,p.y,p.r+3,0,Math.PI*2);ctx.stroke();}});
+ const n=state.nodes[selected];if(!n){$("inspect").textContent="Выберите узел";return;}
+ const lines=state.edges.filter(e=>e.from===selected||e.to===selected);$("inspect").textContent="#"+selected+" · "+name(n,selected)+"\nАктивность "+n.activity.toFixed(4)+" · усталость "+n.fatigue.toFixed(4)+"\nСвязей: "+lines.length+"\n"+lines.slice(0,15).map(e=>e.from+" → "+e.to+" : "+e.weight.toFixed(4)).join(" · ");
+}
+function history(){const c=$("history"),ctx=c.getContext("2d"),w=c.width,h=c.height;ctx.clearRect(0,0,w,h);const data=state.history;if(!data.length)return;
+ const t0=data[0].tick,t1=data.at(-1).tick;
+ for(let i=0;i<=4;i++){ctx.strokeStyle="#2c3b48";ctx.beginPath();ctx.moveTo(32,10+i*(h-30)/4);ctx.lineTo(w-10,10+i*(h-30)/4);ctx.stroke();ctx.fillStyle="#9aafbd";ctx.font="11px system-ui";ctx.fillText(100-i*25+"%",0,14+i*(h-30)/4);}
+ for(const [k,color] of [["energy","#93d77c"],["hydration","#5bb7ef"],["health","#f18a86"],["stamina","#aab8c5"]]){ctx.strokeStyle=color;ctx.lineWidth=1.7;ctx.beginPath();data.forEach((d,i)=>{const x=32+(d.tick-t0)/Math.max(1,t1-t0)*(w-42),y=10+(1-d.vitals[k]/1000)*(h-30);if(i)ctx.lineTo(x,y);else ctx.moveTo(x,y);});ctx.stroke();}
+ $("historyRange").textContent="Такты "+t0+"–"+t1+" · последние "+data.length+" отсчётов";
+}
+function growthChart(){const c=$("growthChart"),ctx=c.getContext("2d"),w=c.width,h=c.height,d=state.history;ctx.clearRect(0,0,w,h);if(!d.length)return;
+ const t0=d[0].tick,t1=d.at(-1).tick;
+ for(const [k,color] of [["associations","#b99ce9"],["edges","#56c8b7"]]){
+ const max=Math.max(1,...d.map(v=>v[k]));ctx.strokeStyle=color;ctx.lineWidth=1.6;ctx.beginPath();
+ d.forEach((v,i)=>{const x=8+(v.tick-t0)/Math.max(1,t1-t0)*(w-16),y=18+(1-v[k]/max)*(h-28);if(i)ctx.lineTo(x,y);else ctx.moveTo(x,y);});ctx.stroke();ctx.fillStyle=color;ctx.font="11px system-ui";ctx.fillText(k==="edges"?"Связи: "+max:"Ассоциации: "+max,k==="edges"?w/2:8,12);}
+}
+function render(s){state=s;$("tick").textContent=s.tick.toLocaleString("ru-RU");$("active").textContent=s.nodes.filter(n=>n.activity>.01).length;$("growth").textContent=s.nodes.filter(n=>role(n)==="Association").length+" / "+s.nodes.filter(n=>role(n)==="Reserve").length;$("edges").textContent=s.edges.length;$("state").textContent=s.running?"● Выполняется":s.vitals.health?"Ⅱ Пауза":"Агент погиб";$("position").textContent="Клетка "+s.position.x+", "+s.position.y;
+ $("saved").textContent=s.status+(s.dirty?" · есть несохранённые изменения":"");$("learning").checked=s.learning;$("learning").disabled=s.running;document.querySelector('[data-cmd="step"]').disabled=s.running||!s.vitals.health;document.querySelector('[data-cmd="run"]').disabled=s.running||!s.vitals.health;$("tile").disabled=s.running;
+ const v=$("vitals");v.replaceChildren();for(const [k,label,color] of [["energy","Энергия","#93d77c"],["hydration","Вода","#5bb7ef"],["stamina","Выносливость","#aab8c5"],["health","Здоровье","#f18a86"]])bar(v,label,s.vitals[k]/1000,color);
+ const g=$("groups");g.replaceChildren();for(let i=0;i<4;i++)bar(g,groups[i],s.last?.transition.group_means[i]||0,palette[i]);
+ const t=s.last?.transition;$("decision").textContent=t?"Выбор: "+(t.selected==null?"нет":name(s.nodes[t.selected],t.selected))+" · действие: "+(actionNames[s.last.outcome.action]||"—")+" · "+JSON.stringify(s.last.outcome.effect):"Ожидание первого такта";
+ const events=$("events");events.replaceChildren();for(const e of [...s.events].reverse()){const d=document.createElement("div");d.textContent=e;events.append(d);}
+ drawWorld();graph();history();growthChart();
+}
+async function cmd(obj){if(busy||closed)return;busy=true;try{while(polling)await new Promise(r=>setTimeout(r,25));const r=await fetch("/api/command",{method:"POST",headers:{"Content-Type":"application/json","X-MOD-Lab":"1"},body:JSON.stringify(obj)});const s=await r.json();if(!r.ok)throw Error(s.error);render(s);$("message").textContent="";if(obj.cmd==="shutdown"){closed=true;$("message").textContent="Сохранено. Приложение завершено.";$("state").textContent="Остановлено";}}catch(e){$("message").textContent=e.message;}finally{busy=false;}}
+async function poll(){if(!busy&&!closed){polling=true;try{const r=await fetch("/api/state");if(!r.ok)throw Error("HTTP "+r.status);render(await r.json());}catch(e){$("message").textContent="Нет связи: "+e.message;}finally{polling=false;}}if(!closed)setTimeout(poll,500);}
+document.querySelectorAll("[data-cmd]").forEach(b=>b.onclick=()=>cmd({cmd:b.dataset.cmd}));
+$("speedApply").onclick=()=>cmd({cmd:"speed",value:Number($("speed").value)});
+$("learning").onchange=()=>cmd({cmd:"learning",enabled:$("learning").checked});
+$("node").oninput=()=>{if(state)graph();};$("reserve").onchange=()=>{if(state)graph();};
+$("graph").onclick=e=>{if(!state)return;const c=$("graph"),r=c.getBoundingClientRect(),x=(e.clientX-r.left)*c.width/r.width,y=(e.clientY-r.top)*c.height/r.height;let best=-1,dist=100;points.forEach((p,i)=>{if(!p)return;const d=(p.x-x)**2+(p.y-y)**2;if(d<dist){dist=d;best=i;}});if(best>=0){$("node").value=best;graph();}};
+$("world").onclick=e=>{if(!state)return;const r=$("world").getBoundingClientRect(),[w,h]=state.dimensions,x=Math.floor((e.clientX-r.left)*w/r.width),y=Math.floor((e.clientY-r.top)*h/r.height);if(x<0||y<0||x>=w||y>=h)return;$("cell").textContent=x+","+y+": "+JSON.stringify(state.tiles[y*w+x]);const t=$("tile").value;if(t&&!state.running)cmd({cmd:"tile",x,y,tile:t==="Food"?{Food:1000}:t});};
+poll();

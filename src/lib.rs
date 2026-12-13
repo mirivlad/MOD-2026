@@ -168,3 +168,5 @@ pub mod agent;
 pub mod checkpoint;
 
 pub mod classic;
+
+pub mod lab;

@@ -70,14 +70,14 @@ impl Vitals {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Observation {
     /// Current cell, then north, east, south, west. Out of bounds appears as Wall.
     pub local: [Tile; 5],
     pub vitals: Vitals,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Effect {
     Waited,
     Moved,
@@ -88,7 +88,7 @@ pub enum Effect {
     Unavailable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Outcome {
     pub action: Action,
     pub effect: Effect,
@@ -181,6 +181,17 @@ impl World {
             return Err(Error::InvalidValue);
         }
         Ok(world)
+    }
+    pub fn set_tile(&mut self, p: Position, t: Tile) -> Result<(), Error> {
+        if p.x >= self.width
+            || p.y >= self.height
+            || matches!(t, Tile::Food(0))
+            || (p == self.position && t == Tile::Wall)
+        {
+            return Err(Error::InvalidValue);
+        }
+        self.tiles[p.y * self.width + p.x] = t;
+        Ok(())
     }
     pub fn dimensions(&self) -> (usize, usize) {
         (self.width, self.height)

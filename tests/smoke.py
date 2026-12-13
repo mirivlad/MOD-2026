@@ -1,0 +1,80 @@
+"""Short end-to-end laboratory test, intended for disposable CI runners."""
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+BASE = "http://127.0.0.1:7878"
+HEADERS = {"Origin": BASE, "X-MOD-Lab": "1", "Content-Type": "application/json"}
+
+def get(path):
+    with urllib.request.urlopen(BASE + path, timeout=3) as response:
+        return response.read()
+
+def command(obj, expected=200, headers=HEADERS):
+    req = urllib.request.Request(BASE + "/api/command", data=json.dumps(obj).encode(), headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as response:
+            assert response.status == expected
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        assert error.code == expected, (error.code, error.read())
+        return json.load(error)
+
+def start(executable, data):
+    p = subprocess.Popen([str(pathlib.Path(executable).resolve()), "--data", data], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for _ in range(100):
+        if p.poll() is not None:
+            raise RuntimeError(p.communicate()[0].decode(errors="replace"))
+        try:
+            return p, json.loads(get("/api/state"))
+        except (OSError, urllib.error.URLError):
+            time.sleep(.1)
+    p.kill()
+    raise RuntimeError("laboratory did not start")
+
+def stop(p):
+    if p.poll() is None:
+        p.kill()
+    p.communicate(timeout=10)
+
+with tempfile.TemporaryDirectory() as directory:
+    p, state = start(sys.argv[1], directory)
+    try:
+        assert state["tick"] == 0 and not state["running"]
+        assert len(state["nodes"]) == 400
+        assert b"MOD-2026" in get("/")
+        assert b"function render" in get("/app.js")
+        assert b".panel" in get("/style.css")
+        command({"cmd": "run"}, 403, {**HEADERS, "Origin": "https://example.com"})
+        command({"cmd": "speed", "value": 201}, 409)
+        assert command({"cmd": "step"})["tick"] == 1
+        state = command({"cmd": "tile", "x": 1, "y": 1, "tile": {"Food": 500}})
+        assert state["tiles"][25] == {"Food": 500}
+        assert not command({"cmd": "learning", "enabled": False})["learning"]
+        command({"cmd": "speed", "value": 20})
+        assert command({"cmd": "run"})["running"]
+        time.sleep(.35)
+        paused = command({"cmd": "pause"})
+        assert paused["tick"] > 1 and not paused["running"]
+        time.sleep(.2)
+        assert json.loads(get("/api/state"))["tick"] == paused["tick"]
+        saved = command({"cmd": "shutdown"})
+        assert not saved["dirty"]
+        assert p.wait(timeout=10) == 0
+    finally:
+        stop(p)
+    p, restored = start(sys.argv[1], directory)
+    try:
+        for key in ["tick", "nodes", "edges", "tiles", "position", "vitals", "learning", "history", "events", "last"]:
+            assert restored[key] == saved[key], key
+        assert not restored["running"]
+        command({"cmd": "shutdown"})
+        assert p.wait(timeout=10) == 0
+    finally:
+        stop(p)
+print("HTTP smoke test passed")

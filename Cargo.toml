@@ -1,11 +1,13 @@
 [package]
 name = "mod2026"
-version = "0.1.0"
+version = "0.2.0-alpha.1"
 edition = "2024"
 license = "AGPL-3.0-only"
 description = "Research laboratory inspired by Amosov's M-networks"
 
 [dependencies]
+ctrlc = { version = "3.5.4", features = ["termination"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 sha2 = "0.10"
+tiny_http = "0.12"

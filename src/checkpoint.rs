@@ -73,7 +73,7 @@ impl Write for PayloadWriter<'_> {
         self.file.flush()
     }
 }
-fn entries(dir: &Path) -> Result<Vec<(u64, PathBuf)>, CheckpointError> {
+pub(crate) fn entries(dir: &Path) -> Result<Vec<(u64, PathBuf)>, CheckpointError> {
     let mut list = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -100,10 +100,18 @@ fn entries(dir: &Path) -> Result<Vec<(u64, PathBuf)>, CheckpointError> {
 /// Requires a local filesystem supporting hard links (e.g. NTFS, ext4).
 /// A competing writer can fail safely; no existing checkpoint is overwritten.
 pub fn save(dir: &Path, agent: &Agent, max_bytes: u64) -> Result<PathBuf, CheckpointError> {
-    use std::io::{Seek, SeekFrom};
     agent
         .validate_state()
         .map_err(|_| CheckpointError::Invalid("agent state"))?;
+    save_version(dir, agent, max_bytes, VERSION)
+}
+pub(crate) fn save_version<T: serde::Serialize>(
+    dir: &Path,
+    agent: &T,
+    max_bytes: u64,
+    version: u32,
+) -> Result<PathBuf, CheckpointError> {
+    use std::io::{Seek, SeekFrom};
     if max_bytes < HEADER {
         return Err(CheckpointError::TooLarge);
     }
@@ -145,7 +153,7 @@ pub fn save(dir: &Path, agent: &Agent, max_bytes: u64) -> Result<PathBuf, Checkp
         };
         file.seek(SeekFrom::Start(0))?;
         file.write_all(MAGIC)?;
-        file.write_all(&VERSION.to_le_bytes())?;
+        file.write_all(&version.to_le_bytes())?;
         file.write_all(&len.to_le_bytes())?;
         file.write_all(&hash)?;
         file.sync_all()?;
@@ -164,6 +172,13 @@ pub fn save(dir: &Path, agent: &Agent, max_bytes: u64) -> Result<PathBuf, Checkp
 }
 
 pub fn load(path: &Path, max_bytes: u64) -> Result<Agent, CheckpointError> {
+    load_version(path, max_bytes, VERSION)
+}
+pub(crate) fn load_version<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    max_bytes: u64,
+    expected_version: u32,
+) -> Result<T, CheckpointError> {
     let mut file = File::open(path)?;
     let actual = file.metadata()?.len();
     if actual > max_bytes {
@@ -178,7 +193,7 @@ pub fn load(path: &Path, max_bytes: u64) -> Result<Agent, CheckpointError> {
         return Err(CheckpointError::Invalid("magic"));
     }
     let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
-    if version != VERSION {
+    if version != expected_version {
         return Err(CheckpointError::Unsupported(version));
     }
     let len = u64::from_le_bytes(header[12..20].try_into().unwrap());
