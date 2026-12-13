@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     fs,
+    io::{BufRead, BufReader, BufWriter, Cursor, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -161,6 +162,51 @@ struct Saved {
     initial_topology: Option<InitialTopology>,
     #[serde(default)]
     decisions: VecDeque<Decision>,
+    #[serde(default)]
+    recording: bool,
+    #[serde(default)]
+    branch: Option<BranchSource>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct BranchSource {
+    archive: String,
+    experiment: u64,
+    generation: u64,
+    tick: u64,
+    newborn: bool,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExperimentOptions {
+    planning: bool,
+    planning_assistance: f64,
+    balanced_attention: bool,
+    outcome_learning: bool,
+    plasticity: bool,
+    renewable: bool,
+    auto_offspring: bool,
+    auto_penalty: bool,
+    recording: bool,
+    speed: u32,
+}
+impl ExperimentOptions {
+    fn apply(self, s: &mut Saved) -> Result<(), String> {
+        if !(1..=MAX_SPEED).contains(&self.speed) {
+            return Err("Скорость 1–200".into());
+        }
+        let mut c = s.agent.network().config();
+        c.planning = self.planning;
+        c.planning_assistance = self.planning_assistance;
+        c.balanced_attention = self.balanced_attention;
+        c.outcome_learning = self.outcome_learning;
+        c.plasticity = self.plasticity;
+        s.agent.set_config(c).map_err(|e| format!("{e:?}"))?;
+        s.renewable = self.renewable;
+        s.auto_offspring = self.auto_offspring;
+        s.auto_penalty = self.auto_penalty;
+        s.recording = self.recording;
+        Ok(())
+    }
 }
 fn default_penalty() -> bool {
     true
@@ -215,6 +261,52 @@ impl Saved {
         Ok(())
     }
 }
+struct TraceRecorder {
+    writer: BufWriter<fs::File>,
+    since_check: u64,
+    snapshots: PathBuf,
+}
+impl TraceRecorder {
+    fn open(root: &Path, s: &Saved) -> Result<Self, String> {
+        let dir = root.join("trace");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        for i in 1u64.. {
+            let path = dir.join(format!(
+                "e{}-g{}-segment-{i:06}.jsonl",
+                s.experiment, s.generation
+            ));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(f) => {
+                    let snapshots = path.with_extension("snapshots");
+                    let result = (|| -> Result<Self, String> {
+                        let base = checkpoint::save_version(&snapshots, s, MAX_FILE, VERSION)
+                            .map_err(|e| e.to_string())?;
+                        let mut writer = BufWriter::with_capacity(64 * 1024, f);
+                        serde_json::to_writer(&mut writer,&serde_json::json!({"kind":"trace_start","experiment":s.experiment,"generation":s.generation,
+                            "base_tick":s.agent.network().tick(),"first_tick":s.agent.network().tick().saturating_add(1),"software":env!("CARGO_PKG_VERSION"),
+                            "base_snapshot":format!("{}/{}",snapshots.file_name().unwrap_or_default().to_string_lossy(),base.file_name().unwrap_or_default().to_string_lossy())})).map_err(|e|e.to_string())?;
+                        writer.write_all(b"\n").map_err(|e| e.to_string())?;
+                        writer.flush().map_err(|e| e.to_string())?;
+                        Ok(Self {
+                            writer,
+                            since_check: 0,
+                            snapshots,
+                        })
+                    })();
+                    // A partially initialized segment stays on disk for diagnosis.
+                    return result;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        unreachable!()
+    }
+}
 pub struct Lab {
     saved: Saved,
     dir: PathBuf,
@@ -223,6 +315,7 @@ pub struct Lab {
     last_save: Instant,
     dirty: bool,
     status: String,
+    trace: Option<TraceRecorder>,
 }
 fn initial(seed: u64) -> Result<Saved, Error> {
     initial_with_topology(InitialTopology::default(), seed).map_err(|_| Error::InvalidValue)
@@ -336,6 +429,8 @@ fn initial_with_topology(topology: InitialTopology, seed: u64) -> Result<Saved, 
         experiment: 0,
         initial_topology: Some(topology),
         decisions: VecDeque::new(),
+        recording: false,
+        branch: None,
     })
 }
 fn disk_usage(dir: &Path) -> Result<u64, String> {
@@ -558,6 +653,7 @@ impl Lab {
             last_save: Instant::now(),
             dirty: false,
             status,
+            trace: None,
         })
     }
     fn event(&mut self, s: String) {
@@ -578,6 +674,18 @@ impl Lab {
         if !self.saved.agent.world().vitals().alive() {
             self.running = false;
             return Err("Агент погиб. Состояние сохранено для исследования.".into());
+        }
+        if self.saved.recording
+            && self.trace.is_none()
+            && let Err(e) = (|| -> Result<(), String> {
+                quota(&self.dir, 2)?;
+                self.trace = Some(TraceRecorder::open(&self.dir, &self.saved)?);
+                Ok(())
+            })()
+        {
+            self.running = false;
+            self.status = format!("Ошибка начала трассы: {e}");
+            return Err(self.status.clone());
         }
         let was_running = self.running;
         let stats = self.saved.stats.get_or_insert_with(|| {
@@ -675,6 +783,13 @@ impl Lab {
         let alive = t.outcome.after.alive();
         self.saved.last = Some(t);
         self.dirty = true;
+        if self.saved.recording
+            && let Err(e) = self.record_tick()
+        {
+            self.running = false;
+            self.status = format!("Ошибка записи трассы: {e}");
+            return Err(self.status.clone());
+        }
         if !alive {
             self.running = false;
             self.event(format!(
@@ -699,6 +814,7 @@ impl Lab {
     pub fn save(&mut self) -> Result<(), String> {
         self.saved.validate()?;
         let result = (|| -> Result<PathBuf, String> {
+            self.flush_trace()?;
             quota(&self.dir, 1)?;
             let p = checkpoint::save_version(&self.dir, &self.saved, MAX_FILE, VERSION)
                 .map_err(|e| e.to_string())?;
@@ -725,6 +841,47 @@ impl Lab {
                 Err(e)
             }
         }
+    }
+    fn flush_trace(&mut self) -> Result<(), String> {
+        if let Some(t) = &mut self.trace {
+            t.writer.flush().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    fn record_tick(&mut self) -> Result<(), String> {
+        let s = &self.saved;
+        let t = s.last.as_ref().ok_or("Нет отчёта такта")?;
+        let n = s.agent.network();
+        let recorder = self.trace.as_mut().unwrap();
+        let row = serde_json::json!({"kind":"tick","experiment":s.experiment,"generation":s.generation,
+            "decision":s.decisions.back(),"observation":t.observation,"group_means":t.transition.group_means,
+            "group_scores":t.transition.group_scores,"local_winners":t.transition.local_winners,
+            "selected_group":t.transition.group_winner,"winner_activity":t.transition.selected.and_then(|i|t.transition.activity.get(i)),
+            "feedback":t.feedback,"delayed_feedback":t.delayed_feedback,"new_link":t.transition.new_link,
+            "reserve_event":t.transition.reserve_event,"explored":t.transition.explored,"pruned":t.transition.pruned,
+            "nodes":n.nodes().len(),"edges":n.edges().len(),
+            "goal":s.agent.planner().and_then(|p|p.goal),
+            "plan":s.agent.planner().and_then(|p|p.plan.as_ref()),
+            "config":n.config(),"renewable":s.renewable});
+        let bytes = serde_json::to_vec(&row).map_err(|e| e.to_string())?;
+        if recorder.since_check + bytes.len() as u64 >= 1024 * 1024 {
+            recorder.writer.flush().map_err(|e| e.to_string())?;
+            quota(&self.dir, 1)?;
+            recorder.since_check = 0;
+        }
+        recorder
+            .writer
+            .write_all(&bytes)
+            .and_then(|()| recorder.writer.write_all(b"\n"))
+            .map_err(|e| e.to_string())?;
+        recorder.since_check += bytes.len() as u64 + 1;
+        if n.tick() % 10000 == 0 {
+            recorder.writer.flush().map_err(|e| e.to_string())?;
+            quota(&self.dir, 2)?;
+            checkpoint::save_version(&recorder.snapshots, s, MAX_FILE, VERSION)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
     pub fn autosave(&mut self) -> Result<(), String> {
         if self.dirty && self.last_save.elapsed() >= Duration::from_secs(30) {
@@ -759,6 +916,8 @@ impl Lab {
         child.auto_offspring = self.saved.auto_offspring;
         child.auto_penalty = self.saved.auto_penalty;
         child.renewable = self.saved.renewable;
+        child.recording = self.saved.recording;
+        child.branch = self.saved.branch.clone();
         let causes: Vec<String> = if contexts.is_empty() {
             vec!["Причина не определена".into()]
         } else {
@@ -816,6 +975,8 @@ impl Lab {
     }
     fn publish_replacement(&mut self, next: Saved, label: &str) -> Result<(), String> {
         next.validate()?;
+        self.flush_trace()?;
+        self.trace = None;
         let path = checkpoint::save_version(&self.dir, &next, MAX_FILE, VERSION)
             .map_err(|e| e.to_string())?;
         self.saved = next;
@@ -839,34 +1000,111 @@ impl Lab {
         }
         Ok(())
     }
-    fn restart(&mut self, topology: InitialTopology) -> Result<(), String> {
+    fn next_experiment(&self) -> Result<u64, String> {
+        let mut max = self.saved.experiment;
+        if let Some(rows) = self.archives()?.as_array() {
+            for row in rows {
+                max = max.max(row["experiment"].as_u64().unwrap_or(0));
+            }
+        }
+        max.checked_add(1)
+            .ok_or("Переполнение номера эксперимента".into())
+    }
+    fn restart(
+        &mut self,
+        topology: InitialTopology,
+        options: Option<ExperimentOptions>,
+    ) -> Result<(), String> {
         if self.running {
             return Err("Сначала пауза".into());
         }
         let mut fresh = initial_with_topology(topology, u64::from(topology.seed))?;
-        let mut max_experiment = self.saved.experiment;
-        if let Some(rows) = self.archives()?.as_array() {
-            for row in rows {
-                max_experiment = max_experiment.max(row["experiment"].as_u64().unwrap_or(0));
-            }
-        }
-        fresh.experiment = max_experiment
-            .checked_add(1)
-            .ok_or("Переполнение номера эксперимента")?;
+        fresh.experiment = self.next_experiment()?;
         let mut c = fresh.agent.network().config();
         c.balanced_attention = self.saved.agent.network().config().balanced_attention;
         c.outcome_learning = self.saved.agent.network().config().outcome_learning;
         c.planning = self.saved.agent.network().config().planning;
+        c.planning_assistance = self.saved.agent.network().config().planning_assistance;
         c.plasticity = self.saved.agent.network().config().plasticity;
         fresh.agent.set_config(c).map_err(|e| format!("{e:?}"))?;
         fresh.auto_offspring = self.saved.auto_offspring;
         fresh.auto_penalty = self.saved.auto_penalty;
         fresh.renewable = self.saved.renewable;
+        fresh.recording = self.saved.recording;
+        if let Some(o) = options {
+            o.apply(&mut fresh)?;
+        }
+
         fresh.validate()?;
         quota(&self.dir, 2)?;
+        self.flush_trace()?;
         let archive = self.archive_current(true)?;
         fresh.events.push_back(format!("0: Новый эксперимент {}; моделей {}, резерв {}, лимит связей {}, seed {}; предыдущий агент: {archive}",fresh.experiment,topology.models,topology.reserve,topology.max_edges,topology.seed));
-        self.publish_replacement(fresh, "Новый эксперимент сохранён")
+        self.publish_replacement(fresh, "Новый эксперимент сохранён")?;
+        if let Some(o) = options {
+            self.speed = o.speed;
+        }
+        Ok(())
+    }
+    fn fork(
+        &mut self,
+        id: &str,
+        newborn: bool,
+        options: Option<ExperimentOptions>,
+    ) -> Result<(), String> {
+        if self.running {
+            return Err("Сначала пауза".into());
+        }
+        let source = self.archive_saved(id)?;
+        if !newborn && !source.agent.world().vitals().alive() {
+            return Err(
+                "Мёртвого агента можно использовать только для рождения новой ветки".into(),
+            );
+        }
+        let mut next = if newborn {
+            let mut s = initial(42).map_err(|e| format!("{e:?}"))?;
+            let seed = u64::from(source.initial_topology.map_or(42, |t| t.seed));
+            s.agent = classic::Agent::new(
+                source.agent.network().offspring(seed),
+                s.agent.world().clone(),
+            );
+            s.initial_topology = source.initial_topology;
+            s.auto_offspring = source.auto_offspring;
+            s.auto_penalty = source.auto_penalty;
+            s.renewable = source.renewable;
+            s.recording = source.recording;
+            s
+        } else {
+            source.clone()
+        };
+        next.experiment = self.next_experiment()?;
+        next.branch = Some(BranchSource {
+            archive: format!("lineage/{id}"),
+            experiment: source.experiment,
+            generation: source.generation,
+            tick: source.agent.network().tick(),
+            newborn,
+        });
+        if let Some(o) = options {
+            o.apply(&mut next)?;
+        }
+        if next.events.len() >= 100 {
+            next.events.pop_front();
+        }
+        next.events.push_back(format!(
+            "{}: Ветка эксперимента {} из {id}; новорождённый: {newborn}",
+            next.agent.network().tick(),
+            next.experiment
+        ));
+        next.validate()?;
+        quota(&self.dir, 2)?;
+        self.flush_trace()?;
+        self.archive_current(true)?;
+        self.publish_replacement(next, "Ветка сохранена")?;
+        if let Some(o) = options {
+            self.speed = o.speed;
+        }
+        Ok(())
     }
     fn expand(&mut self, total: usize, max_edges: usize) -> Result<(), String> {
         if self.running {
@@ -900,6 +1138,23 @@ impl Lab {
         self.publish_replacement(next, "Размер сети изменён")
     }
     pub fn command(&mut self, cmd: Command) -> Result<bool, String> {
+        let audit = if self.trace.is_some()
+            && matches!(
+                cmd,
+                Command::Learning { .. }
+                    | Command::Tile { .. }
+                    | Command::Attention { .. }
+                    | Command::OutcomeLearning { .. }
+                    | Command::Planning { .. }
+                    | Command::Assistance { .. }
+                    | Command::AutoOffspring { .. }
+                    | Command::Renewable { .. }
+                    | Command::Speed { .. }
+            ) {
+            Some(serde_json::to_value(&cmd).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
         match cmd {
             Command::Run => {
                 if !self.saved.agent.world().vitals().alive() {
@@ -1008,6 +1263,24 @@ impl Lab {
                 self.dirty = true;
                 self.save()?;
             }
+            Command::Assistance { value } => {
+                if self.running {
+                    return Err("Сначала пауза".into());
+                }
+                if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                    return Err("Помощь P0: 0–1".into());
+                }
+                self.save()?;
+                let mut c = self.saved.agent.network().config();
+                c.planning_assistance = value;
+                self.saved
+                    .agent
+                    .set_config(c)
+                    .map_err(|e| format!("{e:?}"))?;
+                self.event(format!("Вмешательство: помощь P0 = {value:.3}"));
+                self.dirty = true;
+                self.save()?;
+            }
             Command::AutoOffspring { enabled, penalize } => {
                 self.saved.auto_offspring = enabled;
                 self.saved.auto_penalty = penalize;
@@ -1031,17 +1304,38 @@ impl Lab {
                 reserve,
                 max_edges,
                 seed,
-            } => self.restart(InitialTopology {
-                models,
-                reserve,
-                max_edges,
-                seed,
-            })?,
+                options,
+            } => self.restart(
+                InitialTopology {
+                    models,
+                    reserve,
+                    max_edges,
+                    seed,
+                },
+                options,
+            )?,
+            Command::Fork {
+                id,
+                newborn,
+                options,
+            } => self.fork(&id, newborn, options)?,
+            Command::Recording { enabled } => {
+                if self.running {
+                    return Err("Сначала пауза".into());
+                }
+                self.flush_trace()?;
+                self.trace = None;
+                self.saved.recording = enabled;
+                self.event(format!("Подробная трасса: {enabled}"));
+                self.dirty = true;
+                self.save()?;
+            }
             Command::Archive => {
                 if self.running {
                     return Err("Сначала пауза".into());
                 }
                 quota(&self.dir, 1)?;
+                self.flush_trace()?;
                 let archive = self.archive_current(true)?;
                 self.status = format!("Архив сохранён: {archive}");
             }
@@ -1050,6 +1344,21 @@ impl Lab {
                 self.running = false;
                 self.save()?;
                 return Ok(true);
+            }
+        }
+        if let Some(command) = audit
+            && let Some(trace) = &mut self.trace
+        {
+            let record = serde_json::json!({"kind":"intervention","experiment":self.saved.experiment,"generation":self.saved.generation,"tick":self.saved.agent.network().tick(),"command":command});
+            let result = (|| -> Result<(), String> {
+                serde_json::to_writer(&mut trace.writer, &record).map_err(|e| e.to_string())?;
+                trace.writer.write_all(b"\n").map_err(|e| e.to_string())?;
+                trace.writer.flush().map_err(|e| e.to_string())
+            })();
+            if let Err(e) = result {
+                self.running = false;
+                self.status = format!("Вмешательство выполнено, ошибка записи трассы: {e}");
+                return Err(self.status.clone());
             }
         }
         Ok(false)
@@ -1077,7 +1386,7 @@ impl Lab {
         rows.sort_by(|a, b| b.cmp(a));
         Ok(serde_json::json!(rows.into_iter().map(|(experiment,generation,age,manual,id)|serde_json::json!({"experiment":experiment,"generation":generation,"age":age,"manual":manual,"id":id})).collect::<Vec<_>>()))
     }
-    pub fn archive(&self, id: &str) -> Result<serde_json::Value, String> {
+    fn archive_saved(&self, id: &str) -> Result<Saved, String> {
         if archive_label(id).is_none() {
             return Err("Неверный ID архива".into());
         }
@@ -1104,16 +1413,159 @@ impl Lab {
             let saved: Saved =
                 checkpoint::load_version(&path, MAX_FILE, VERSION).map_err(|e| e.to_string())?;
             saved.validate()?;
-            return Ok(state_json(
-                &saved,
-                false,
-                0,
-                false,
-                "Архив · только чтение",
-                true,
-            ));
+            return Ok(saved);
         }
         Err("Архив пуст".into())
+    }
+    pub fn archive(&self, id: &str) -> Result<serde_json::Value, String> {
+        let saved = self.archive_saved(id)?;
+        Ok(state_json(
+            &saved,
+            false,
+            0,
+            false,
+            "Архив · только чтение",
+            true,
+        ))
+    }
+    pub fn export_agent(&self, id: Option<&str>) -> Result<serde_json::Value, String> {
+        let archived;
+        let s = if let Some(id) = id {
+            archived = self.archive_saved(id)?;
+            &archived
+        } else {
+            &self.saved
+        };
+        Ok(
+            serde_json::json!({"format":"mod2026-agent-v1","software":env!("CARGO_PKG_VERSION"),"checkpoint_version":VERSION,
+            "source":id,"summary":summary_json(s),"state":s}),
+        )
+    }
+    /// Consistent export at a paused tick boundary. Streams one record at a time.
+    pub fn export(
+        &mut self,
+        summary: bool,
+        current_experiment: bool,
+    ) -> Result<ExportReader, String> {
+        if self.running {
+            return Err("Для согласованной выгрузки сначала поставьте эксперимент на паузу".into());
+        }
+        self.flush_trace()?;
+        let filter = current_experiment.then_some(self.saved.experiment);
+        let mut items = VecDeque::new();
+        items.push_back(ExportItem::Record(serde_json::json!({"kind":"manifest","format":"mod2026-research-jsonl-v1",
+            "software":env!("CARGO_PKG_VERSION"),"checkpoint_version":VERSION,"summary_only":summary,"experiment_filter":filter,
+            "current_experiment":self.saved.experiment,"current_generation":self.saved.generation,"current_tick":self.saved.agent.network().tick(),"current_speed":self.speed,
+            "trace_limit":TRACE_LIMIT,"history_limit":300,"event_limit":100,"trace_note":"Per-tick trace starts only when enabled. Segments may overlap after rollback. Past discarded records cannot be recovered.",
+            "action_order":Action::ALL,"world_rules":{"size":[24,24],"energy_per_tick":2,"extra_energy_per_move":2,"water_per_tick":3,"stamina_per_move":5,"food_sites":FOOD_SITES}})));
+        items.push_back(ExportItem::Record(export_record(
+            "current",
+            None,
+            &self.saved,
+            summary,
+        )));
+        let rows = self.archives()?;
+        if let Some(rows) = rows.as_array() {
+            for row in rows {
+                if filter.is_some_and(|id| row["experiment"].as_u64() != Some(id)) {
+                    continue;
+                }
+                let id = row["id"].as_str().ok_or("Недопустимый ID")?;
+                let dir = self.dir.join("lineage").join(id);
+                let mut entries = checkpoint::entries(&dir).map_err(|e| e.to_string())?;
+                if summary {
+                    if let Some((_, path)) = entries.pop() {
+                        items.push_back(ExportItem::Snapshot {
+                            kind: "archive",
+                            id: id.to_owned(),
+                            path,
+                            summary: true,
+                            filter,
+                        });
+                    }
+                } else {
+                    for (_, path) in entries {
+                        let key = format!(
+                            "{id}/{}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        );
+                        items.push_back(ExportItem::Snapshot {
+                            kind: "archive",
+                            id: key,
+                            path,
+                            summary: false,
+                            filter,
+                        });
+                    }
+                }
+            }
+        }
+        if !summary {
+            for (_, path) in checkpoint::entries(&self.dir).map_err(|e| e.to_string())? {
+                let id = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                items.push_back(ExportItem::Snapshot {
+                    kind: "checkpoint",
+                    id,
+                    path,
+                    summary: false,
+                    filter,
+                });
+            }
+            let trace = self.dir.join("trace");
+            if trace.exists() {
+                let mut files = Vec::new();
+                for e in fs::read_dir(trace).map_err(|e| e.to_string())? {
+                    let e = e.map_err(|e| e.to_string())?;
+                    let file_type = e.file_type().map_err(|e| e.to_string())?;
+                    let id = e.file_name().to_string_lossy().into_owned();
+                    let Some(experiment) = id
+                        .strip_prefix('e')
+                        .and_then(|s| s.split_once("-g"))
+                        .and_then(|(e, _)| e.parse::<u64>().ok())
+                    else {
+                        continue;
+                    };
+                    if filter.is_some_and(|f| f != experiment) {
+                        continue;
+                    }
+                    if file_type.is_file() && id.ends_with(".jsonl") {
+                        files.push((id, e.path()));
+                    } else if file_type.is_dir() && id.ends_with(".snapshots") {
+                        for (_, path) in
+                            checkpoint::entries(&e.path()).map_err(|e| e.to_string())?
+                        {
+                            let key = format!(
+                                "{id}/{}",
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            );
+                            items.push_back(ExportItem::Snapshot {
+                                kind: "research_checkpoint",
+                                id: key,
+                                path,
+                                summary: false,
+                                filter,
+                            });
+                        }
+                    }
+                }
+                files.sort();
+                for (id, path) in files {
+                    items.push_back(ExportItem::Trace { id, path });
+                }
+            }
+        }
+        Ok(ExportReader {
+            items,
+            buffer: Cursor::new(Vec::new()),
+            trace: None,
+            records: 0,
+            errors: 0,
+            finished: false,
+        })
     }
     pub fn state(&self) -> serde_json::Value {
         state_json(
@@ -1124,6 +1576,174 @@ impl Lab {
             &self.status,
             false,
         )
+    }
+}
+fn summary_json(s: &Saved) -> serde_json::Value {
+    let n = s.agent.network();
+    let w = s.agent.world();
+    let roles = n.nodes().iter().fold([0usize; 5], |mut counts, node| {
+        counts[match node.role {
+            Role::Receptor(_) => 0,
+            Role::Motivation(_) => 1,
+            Role::Association => 2,
+            Role::Effector(_) => 3,
+            Role::Reserve => 4,
+        }] += 1;
+        counts
+    });
+    let stats=s.stats.as_ref().map(|t|serde_json::json!({"from_tick":t.from_tick,"attempts":t.attempts,"successes":t.successes,
+        "thought_ticks":t.thought_ticks,"food":t.food,"water":t.water,"moves":t.moves,"visited_cells":t.visits.iter().filter(|&&v|v>0).count()}));
+    let planner = s.agent.planner().map(|p| {
+        serde_json::json!({"matched":p.matched,"deferred":p.deferred,"failed":p.failed,
+        "known_cells":p.memory.iter().filter(|t|t.is_some()).count(),"goal":p.goal,"plan":p.plan})
+    });
+    serde_json::json!({"experiment":s.experiment,"generation":s.generation,"tick":n.tick(),"alive":w.vitals().alive(),
+        "vitals":w.vitals(),"position":w.position(),"nodes":n.nodes().len(),"role_counts":roles,
+        "role_order":["receptor","motivation","association","effector","reserve"],
+        "edges":n.edges().len(),"positive_edges":n.edges().iter().filter(|e|e.weight>0.0).count(),
+        "negative_edges":n.edges().iter().filter(|e|e.weight<0.0).count(),
+        "config":n.config(),"initial_topology":s.initial_topology,"parent":s.parent,"branch":s.branch,
+        "renewable":s.renewable,"auto_offspring":s.auto_offspring,"auto_penalty":s.auto_penalty,
+        "recording":s.recording,"stats":stats,"planner":planner,"death_causes":death_context(s).iter().map(|(r,_)|*r).collect::<Vec<_>>(),
+        "coverage":{"history_first":s.history.front().map(|v|v.tick),"history_last":s.history.back().map(|v|v.tick),
+        "decisions_first":s.decisions.front().map(|v|v.tick),"decisions_last":s.decisions.back().map(|v|v.tick),"events":s.events.len()}})
+}
+fn export_record(kind: &str, id: Option<&str>, s: &Saved, summary: bool) -> serde_json::Value {
+    let mut row = serde_json::json!({"kind":kind,"id":id,"summary":summary_json(s)});
+    if !summary {
+        row["state"] = serde_json::to_value(s).expect("validated serializable state");
+    }
+    row
+}
+enum ExportItem {
+    Record(serde_json::Value),
+    Snapshot {
+        kind: &'static str,
+        id: String,
+        path: PathBuf,
+        summary: bool,
+        filter: Option<u64>,
+    },
+    Trace {
+        id: String,
+        path: PathBuf,
+    },
+}
+pub struct ExportReader {
+    items: VecDeque<ExportItem>,
+    buffer: Cursor<Vec<u8>>,
+    trace: Option<(String, BufReader<fs::File>)>,
+    records: u64,
+    errors: u64,
+    finished: bool,
+}
+impl ExportReader {
+    fn error(&mut self, id: &str, e: impl std::fmt::Display) -> serde_json::Value {
+        self.errors += 1;
+        serde_json::json!({"kind":"error","id":id,"message":e.to_string()})
+    }
+    fn next_record(&mut self) -> Option<serde_json::Value> {
+        loop {
+            if let Some((id, reader)) = &mut self.trace {
+                let mut bytes = Vec::new();
+                let result = reader.take(128 * 1024).read_until(b'\n', &mut bytes);
+                match result {
+                    Ok(0) => {
+                        self.trace = None;
+                        continue;
+                    }
+                    Ok(_) if bytes.ends_with(b"\n") => {
+                        match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                            Ok(mut v) if v.is_object() => {
+                                v["segment"] = serde_json::json!(id);
+                                return Some(v);
+                            }
+                            _ => {
+                                let id = id.clone();
+                                return Some(self.error(&id, "Некорректная запись трассы"));
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        let id = id.clone();
+                        self.trace = None;
+                        return Some(
+                            self.error(&id, "Незавершённая или слишком длинная строка трассы"),
+                        );
+                    }
+                    Err(e) => {
+                        let id = id.clone();
+                        self.trace = None;
+                        return Some(self.error(&id, e));
+                    }
+                }
+            }
+            match self.items.pop_front() {
+                Some(ExportItem::Record(v)) => return Some(v),
+                Some(ExportItem::Snapshot {
+                    kind,
+                    id,
+                    path,
+                    summary,
+                    filter,
+                }) => {
+                    let result = (|| -> Result<Saved, String> {
+                        if !fs::symlink_metadata(&path)
+                            .map_err(|e| e.to_string())?
+                            .file_type()
+                            .is_file()
+                        {
+                            return Err("Не обычный файл".into());
+                        }
+                        let s: Saved = checkpoint::load_version(&path, MAX_FILE, VERSION)
+                            .map_err(|e| e.to_string())?;
+                        s.validate()?;
+                        Ok(s)
+                    })();
+                    match result {
+                        Ok(s) if filter.is_none_or(|f| s.experiment == f) => {
+                            return Some(export_record(kind, Some(&id), &s, summary));
+                        }
+                        Ok(_) => continue,
+                        Err(e) => return Some(self.error(&id, e)),
+                    }
+                }
+                Some(ExportItem::Trace { id, path }) => match fs::File::open(path) {
+                    Ok(f) => {
+                        self.trace = Some((id, BufReader::new(f)));
+                        continue;
+                    }
+                    Err(e) => return Some(self.error(&id, e)),
+                },
+                None if !self.finished => {
+                    self.finished = true;
+                    return Some(
+                        serde_json::json!({"kind":"end","records_before_end":self.records,"errors":self.errors}),
+                    );
+                }
+                None => return None,
+            }
+        }
+    }
+}
+impl Read for ExportReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = self.buffer.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            let Some(v) = self.next_record() else {
+                return Ok(0);
+            };
+            let mut line = serde_json::to_vec(&v).map_err(std::io::Error::other)?;
+            line.push(b'\n');
+            self.records += 1;
+            self.buffer = Cursor::new(line);
+        }
     }
 }
 fn archive_label(id: &str) -> Option<(u64, u64, u64, bool)> {
@@ -1176,10 +1796,10 @@ fn state_json(
         "death_causes":death_context(saved).iter().map(|(s,_)|*s).collect::<Vec<_>>(),
         "stats":saved.stats,"auto_offspring":saved.auto_offspring,"auto_penalty":saved.auto_penalty,
         "renewable":saved.renewable,"archived":archived,"experiment":saved.experiment,"initial_topology":saved.initial_topology,
-        "max_edges":n.config().max_edges,"max_nodes":MAX_NODES,"max_edge_limit":MAX_EDGES})
+        "recording":saved.recording,"branch":saved.branch,"config":n.config(),"max_edges":n.config().max_edges,"max_nodes":MAX_NODES,"max_edge_limit":MAX_EDGES})
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Run,
@@ -1206,6 +1826,9 @@ pub enum Command {
     Planning {
         enabled: bool,
     },
+    Assistance {
+        value: f64,
+    },
     AutoOffspring {
         enabled: bool,
         penalize: bool,
@@ -1222,6 +1845,17 @@ pub enum Command {
         reserve: usize,
         max_edges: usize,
         seed: u32,
+        #[serde(default)]
+        options: Option<ExperimentOptions>,
+    },
+    Fork {
+        id: String,
+        newborn: bool,
+        #[serde(default)]
+        options: Option<ExperimentOptions>,
+    },
+    Recording {
+        enabled: bool,
     },
     Archive,
     Offspring {
@@ -1233,6 +1867,110 @@ pub enum Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn research_export_and_forks_keep_source_immutable() {
+        let dir = std::env::temp_dir().join(format!(
+            "mod2026-research-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut lab = Lab::open(&dir).unwrap();
+        lab.command(Command::Recording { enabled: true }).unwrap();
+        lab.command(Command::Planning { enabled: true }).unwrap();
+        for _ in 0..15 {
+            lab.step().unwrap();
+        }
+        lab.command(Command::Assistance { value: 0.5 }).unwrap();
+        for _ in 0..5 {
+            lab.step().unwrap();
+        }
+        lab.command(Command::Archive).unwrap();
+        let rows = lab.archives().unwrap();
+        let id = rows[0]["id"].as_str().unwrap().to_owned();
+        let source = lab.archive_saved(&id).unwrap();
+        let exported = lab.export_agent(Some(&id)).unwrap();
+        assert_eq!(exported["state"], serde_json::to_value(&source).unwrap());
+        let parse = |reader: ExportReader| {
+            BufReader::new(reader)
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(&l.unwrap()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let summary = parse(lab.export(true, false).unwrap());
+        assert_eq!(summary[0]["kind"], "manifest");
+        assert_eq!(summary.last().unwrap()["errors"], 0);
+        assert!(summary.iter().any(|r| r["kind"] == "archive"
+            && r["summary"]["tick"] == 20
+            && r.get("state").is_none()));
+        let full = parse(lab.export(false, false).unwrap());
+        assert_eq!(full.last().unwrap()["errors"], 0);
+        assert_eq!(full.iter().filter(|r| r["kind"] == "tick").count(), 20);
+        assert_eq!(
+            full.iter().filter(|r| r["kind"] == "intervention").count(),
+            1
+        );
+        assert!(
+            full.iter()
+                .any(|r| r["kind"] == "research_checkpoint" && r["summary"]["tick"] == 0)
+        );
+        assert!(full.iter().any(
+            |r| r["kind"] == "archive" && r["state"] == serde_json::to_value(&source).unwrap()
+        ));
+        lab.command(Command::Fork {
+            id: id.clone(),
+            newborn: false,
+            options: None,
+        })
+        .unwrap();
+        assert_eq!(lab.saved.agent, source.agent);
+        assert_eq!(lab.saved.stats, source.stats);
+        assert_eq!(lab.saved.experiment, 1);
+        assert_eq!(lab.saved.branch.as_ref().unwrap().tick, 20);
+        assert_eq!(lab.archive_saved(&id).unwrap(), source);
+        let mut expected = source.agent.clone();
+        let expected_tick = expected.advance().unwrap();
+        lab.step().unwrap();
+        assert_eq!(lab.saved.last.as_ref().unwrap(), &expected_tick);
+        let current = parse(lab.export(false, true).unwrap());
+        assert!(
+            current
+                .iter()
+                .filter(|r| r["kind"] == "tick")
+                .all(|r| r["experiment"] == 1)
+        );
+        assert_eq!(current.iter().filter(|r| r["kind"] == "tick").count(), 1);
+        let opts = ExperimentOptions {
+            planning: true,
+            planning_assistance: 0.0,
+            balanced_attention: true,
+            outcome_learning: true,
+            plasticity: false,
+            renewable: true,
+            auto_offspring: false,
+            auto_penalty: false,
+            recording: false,
+            speed: 123,
+        };
+        lab.command(Command::Fork {
+            id: id.clone(),
+            newborn: true,
+            options: Some(opts),
+        })
+        .unwrap();
+        assert_eq!(lab.saved.agent.network().tick(), 0);
+        assert_eq!(lab.saved.agent.world().vitals().health, 1000);
+        assert_eq!(lab.saved.agent.network().config().planning_assistance, 0.0);
+        assert!(!lab.saved.agent.network().config().plasticity);
+        assert!(lab.saved.renewable);
+        assert_eq!(lab.speed(), 123);
+        assert_eq!(lab.saved.experiment, 2);
+        assert_eq!(lab.archive_saved(&id).unwrap(), source);
+        assert_eq!(Lab::open(&dir).unwrap().saved, lab.saved);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn planner_diagnostic() {
         let root = std::env::temp_dir().join(format!(
@@ -1451,7 +2189,8 @@ mod tests {
                 models: 1000,
                 reserve: 100,
                 max_edges: 25,
-                seed: 42
+                seed: 42,
+                options: None
             })
             .is_err()
         );
@@ -1461,6 +2200,7 @@ mod tests {
             reserve: 600,
             max_edges: 6000,
             seed: 17,
+            options: None,
         })
         .unwrap();
         assert_eq!(lab.saved.experiment, 1);
@@ -1476,6 +2216,7 @@ mod tests {
             reserve: 362,
             max_edges: 2000,
             seed: 42,
+            options: None,
         })
         .unwrap();
         assert_eq!(lab.saved.experiment, 2);

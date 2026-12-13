@@ -151,4 +151,41 @@ with tempfile.TemporaryDirectory() as directory:
         assert p.wait(timeout=10) == 0
     finally:
         stop(p)
+with tempfile.TemporaryDirectory() as directory:
+    p, state = start(sys.argv[1], directory)
+    try:
+        options = dict(planning=True, planning_assistance=0.0, balanced_attention=True,
+                       outcome_learning=True, plasticity=True, renewable=True,
+                       auto_offspring=False, auto_penalty=True, recording=True, speed=100)
+        fresh = command({"cmd": "restart", "models": 38, "reserve": 362,
+                         "max_edges": 2000, "seed": 42, "options": options})
+        assert fresh["recording"] and fresh["config"]["planning_assistance"] == 0
+        for _ in range(5):
+            current = command({"cmd": "step"})
+        command({"cmd": "archive"})
+        rows = json.loads(get("/api/archives"))
+        source = rows[0]["id"]
+        snap = json.loads(get("/api/export/agent/" + source))
+        assert snap["state"]["agent"]["network"]["tick"] == 5
+        assert snap["summary"]["config"]["planning_assistance"] == 0
+        full = [json.loads(line) for line in get("/api/export/experiment").splitlines()]
+        assert full[0]["kind"] == "manifest" and full[-1]["errors"] == 0
+        assert sum(r["kind"] == "tick" for r in full) == 5
+        assert any(r["kind"] == "research_checkpoint" for r in full)
+        summary = [json.loads(line) for line in get("/api/export/summary").splitlines()]
+        assert summary[-1]["errors"] == 0
+        assert all("state" not in row for row in summary)
+        branched = command({"cmd": "fork", "id": source, "newborn": False})
+        assert branched["experiment"] == 2 and branched["tick"] == 5
+        assert branched["nodes"] == current["nodes"] and branched["edges"] == current["edges"]
+        assert branched["branch"]["archive"] == "lineage/" + source
+        assert json.loads(get("/api/export/agent/" + source)) == snap
+        born = command({"cmd": "fork", "id": source, "newborn": True, "options": options})
+        assert born["experiment"] == 3 and born["tick"] == 0
+        assert born["vitals"]["health"] == 1000 and not born["running"]
+        assert born["edges"] == current["edges"] or len(born["edges"]) <= len(current["edges"])
+        command({"cmd": "shutdown"})
+        assert p.wait(timeout=10) == 0
+    finally:
+        stop(p)
 print("HTTP smoke test passed")

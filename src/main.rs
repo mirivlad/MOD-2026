@@ -38,6 +38,19 @@ fn send(r: Request, code: u16, mime: &str, body: String) {
 fn json(r: Request, code: u16, v: serde_json::Value) {
     send(r, code, "application/json; charset=utf-8", v.to_string());
 }
+fn download(r: Request, mime: &str, name: &str, body: impl Read + Send + 'static) {
+    let headers = vec![
+        Header::from_bytes("Content-Type", mime).unwrap(),
+        Header::from_bytes(
+            "Content-Disposition",
+            format!("attachment; filename=\"{name}\""),
+        )
+        .unwrap(),
+        Header::from_bytes("Cache-Control", "no-store").unwrap(),
+        Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap(),
+    ];
+    let _ = r.respond(Response::new(StatusCode(200), headers, body, None, None));
+}
 fn request(mut r: Request, lab: &mut Lab) -> bool {
     if header(&r, "Host") != Some(ADDRESS) {
         json(
@@ -68,6 +81,41 @@ fn request(mut r: Request, lab: &mut Lab) -> bool {
             include_str!("../web/style.css").into(),
         ),
         (&Method::Get, "/api/state") => json(r, 200, lab.state()),
+        (
+            &Method::Get,
+            p @ ("/api/export/summary" | "/api/export/all" | "/api/export/experiment"),
+        ) => {
+            let summary = p.ends_with("/summary");
+            let current = p.ends_with("/experiment");
+            match lab.export(summary, current) {
+                Ok(reader) => download(
+                    r,
+                    "application/x-ndjson",
+                    if summary {
+                        "mod2026-summary.jsonl"
+                    } else if current {
+                        "mod2026-experiment.jsonl"
+                    } else {
+                        "mod2026-all.jsonl"
+                    },
+                    reader,
+                ),
+                Err(e) => json(r, 409, serde_json::json!({"error":e})),
+            }
+        }
+        (&Method::Get, p) if p == "/api/export/agent" || p.starts_with("/api/export/agent/") => {
+            let id = p.strip_prefix("/api/export/agent/");
+            match lab.export_agent(id) {
+                Ok(v) => download(
+                    r,
+                    "application/json",
+                    "mod2026-agent.json",
+                    std::io::Cursor::new(v.to_string().into_bytes()),
+                ),
+                Err(e) => json(r, 404, serde_json::json!({"error":e})),
+            }
+        }
+
         (&Method::Get, "/api/archives") => match lab.archives() {
             Ok(v) => json(r, 200, v),
             Err(e) => json(r, 500, serde_json::json!({"error":e})),

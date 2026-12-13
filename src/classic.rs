@@ -61,6 +61,8 @@ pub struct Config {
     pub outcome_learning: bool,
     #[serde(default)]
     pub planning: bool,
+    #[serde(default = "full_assistance")]
+    pub planning_assistance: f64,
     pub retention: f64,
     pub local_boost: f64,
     pub local_inhibition: f64,
@@ -78,12 +80,16 @@ pub struct Config {
     pub probe_window: u64,
     pub max_edges: usize,
 }
+fn full_assistance() -> f64 {
+    1.0
+}
 impl Default for Config {
     fn default() -> Self {
         Self {
             balanced_attention: false,
             outcome_learning: false,
             planning: false,
+            planning_assistance: 1.0,
             retention: 0.2,
             local_boost: 0.1,
             local_inhibition: 0.3,
@@ -106,6 +112,7 @@ impl Default for Config {
 impl Config {
     fn validate(self) -> Result<(), Error> {
         if ![
+            self.planning_assistance,
             self.retention,
             self.local_boost,
             self.local_inhibition,
@@ -588,10 +595,13 @@ impl Network {
                 (*a - self.nodes[i].fatigue).clamp(0.0, 1.0)
             };
         }
-        if let Some(action) = intention {
+        if c.planning_assistance > 0.0
+            && let Some(action) = intention
+        {
             for (i, n) in self.nodes.iter().enumerate() {
                 if n.role == Role::Effector(action) {
-                    preliminary[i] = (0.75 + 0.25 * preliminary[i]).min(1.0);
+                    let boost = 0.75 * c.planning_assistance;
+                    preliminary[i] = (boost + (1.0 - boost) * preliminary[i]).min(1.0);
                 }
             }
         }
@@ -618,8 +628,8 @@ impl Network {
                 *score = (*score - self.group_fatigue[g]).max(0.0);
             }
         }
-        if intention.is_some() {
-            group_scores[3] = (group_scores[3] + 0.65).min(1.0);
+        if intention.is_some() && c.planning_assistance > 0.0 {
+            group_scores[3] = (group_scores[3] + 0.65 * c.planning_assistance).min(1.0);
         }
         let mut group_winner = None;
         for g in 0..GROUPS {
@@ -1141,6 +1151,28 @@ mod tests {
         assert_eq!(n.edges().len(), 1);
         assert_eq!(n.advance(world().observe()).unwrap().pruned, 1);
         assert!(n.edges().is_empty());
+    }
+    #[test]
+    fn zero_planner_assistance_does_not_change_network_transition() {
+        let c = Config {
+            planning_assistance: 0.0,
+            balanced_attention: true,
+            ..quiet()
+        };
+        let nodes = vec![
+            Node::new(Role::Receptor(2)),
+            Node::new(Role::Effector(Action::East)),
+        ];
+        let mut a = Network::new(nodes, vec![], c, 42).unwrap();
+        let mut b = a.clone();
+        for _ in 0..20 {
+            assert_eq!(
+                a.advance(world().observe()).unwrap(),
+                b.advance_intended(world().observe(), Some(Action::East))
+                    .unwrap()
+            );
+        }
+        assert_eq!(a, b);
     }
     #[test]
     fn all_motor_effectors_move_and_drink_when_selected() {
