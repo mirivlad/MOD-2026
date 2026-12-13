@@ -2,7 +2,7 @@
 use crate::world::encode;
 use crate::world::{Action, Observation, Outcome, World};
 use crate::{Edge, Error, unit};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 const GROUPS: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -57,6 +57,8 @@ impl Node {
 pub struct Config {
     #[serde(default)]
     pub balanced_attention: bool,
+    #[serde(default)]
+    pub outcome_learning: bool,
     pub retention: f64,
     pub local_boost: f64,
     pub local_inhibition: f64,
@@ -78,6 +80,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             balanced_attention: false,
+            outcome_learning: false,
             retention: 0.2,
             local_boost: 0.1,
             local_inhibition: 0.3,
@@ -150,6 +153,19 @@ pub struct Transition {
     pub action: Option<Action>,
     pub reserve_event: Option<ReserveEvent>,
     pub new_link: Option<Edge>,
+    #[serde(default)]
+    pub explored: Option<usize>,
+    #[serde(default)]
+    pub pruned: usize,
+}
+const CREDIT_WINDOW: u64 = 32;
+const MAX_CREDIT_MOVES: usize = 8;
+const MAX_CREDIT_INPUTS: usize = 64;
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct MoveCredit {
+    tick: u64,
+    to: usize,
+    inputs: Vec<(usize, f64)>,
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "NetworkState")]
@@ -163,6 +179,8 @@ pub struct Network {
     patterns: BTreeSet<Vec<usize>>,
     #[serde(default)]
     group_fatigue: [f64; GROUPS],
+    #[serde(default)]
+    move_credit: VecDeque<MoveCredit>,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -176,6 +194,8 @@ struct NetworkState {
     patterns: BTreeSet<Vec<usize>>,
     #[serde(default)]
     group_fatigue: [f64; GROUPS],
+    #[serde(default)]
+    move_credit: VecDeque<MoveCredit>,
 }
 impl TryFrom<NetworkState> for Network {
     type Error = &'static str;
@@ -189,6 +209,7 @@ impl TryFrom<NetworkState> for Network {
             probe: s.probe,
             patterns: s.patterns,
             group_fatigue: s.group_fatigue,
+            move_credit: s.move_credit,
         };
         n.validate_state().map_err(|_| "invalid C0 network")?;
         Ok(n)
@@ -219,6 +240,21 @@ impl Network {
                 .edges
                 .windows(2)
                 .any(|w| (w[0].from, w[0].to) >= (w[1].from, w[1].to))
+        {
+            return Err(Error::InvalidValue);
+        }
+        if self.move_credit.len() > MAX_CREDIT_MOVES
+            || self.move_credit.iter().any(|m| {
+                m.tick == 0
+                    || m.tick > self.tick
+                    || m.to >= n
+                    || m.inputs.len() > MAX_CREDIT_INPUTS
+                    || !matches!(
+                        self.nodes[m.to].role,
+                        Role::Effector(Action::North | Action::East | Action::South | Action::West)
+                    )
+                    || m.inputs.iter().any(|&(from, a)| from >= n || !unit(a))
+            })
         {
             return Err(Error::InvalidValue);
         }
@@ -316,6 +352,7 @@ impl Network {
             probe: None,
             patterns: BTreeSet::new(),
             group_fatigue: [0.0; GROUPS],
+            move_credit: VecDeque::new(),
         })
     }
     /// Experimental intergenerational inheritance; not an original MOD-2 rule.
@@ -329,6 +366,7 @@ impl Network {
             n.fatigue = 0.0;
         }
         child.group_fatigue = [0.0; GROUPS];
+        child.move_credit.clear();
         child.tick = 0;
         child.rng = seed;
         child
@@ -367,6 +405,80 @@ impl Network {
             _ => None,
         }
     }
+    fn feedback(&mut self, to: usize, activity: &[f64], signal: f64) -> usize {
+        if signal == 0.0 {
+            return 0;
+        }
+        let mut changed = 0;
+        for e in &mut self.edges {
+            if e.to == to
+                && let Some(&a) = activity.get(e.from)
+            {
+                let old = e.weight;
+                e.weight = (old + 0.12 * signal * a).clamp(-1.0, 1.0);
+                changed += usize::from(e.weight != old);
+            }
+        }
+        changed
+    }
+    fn remember_move(&mut self, to: usize, activity: &[f64]) {
+        let mut inputs: Vec<_> = self
+            .edges
+            .iter()
+            .filter(|e| e.to == to)
+            .filter_map(|e| {
+                activity
+                    .get(e.from)
+                    .copied()
+                    .filter(|a| *a > 0.01)
+                    .map(|a| (e.from, a))
+            })
+            .collect();
+        inputs.sort_by(|(ai, a), (bi, b)| b.total_cmp(a).then_with(|| ai.cmp(bi)));
+        inputs.truncate(MAX_CREDIT_INPUTS);
+        if self.move_credit.len() >= MAX_CREDIT_MOVES {
+            self.move_credit.pop_front();
+        }
+        self.move_credit.push_back(MoveCredit {
+            tick: self.tick,
+            to,
+            inputs,
+        });
+    }
+    fn expire_credit(&mut self) {
+        self.move_credit
+            .retain(|m| self.tick.saturating_sub(m.tick) <= CREDIT_WINDOW);
+    }
+    fn reward_recent_moves(&mut self, signal: f64) -> usize {
+        self.expire_credit();
+        let mut changed = 0;
+        for m in self.move_credit.drain(..) {
+            let gain =
+                0.08 * signal * (1.0 - (self.tick - m.tick) as f64 / (CREDIT_WINDOW + 1) as f64);
+            for (from, a) in m.inputs {
+                if let Ok(i) = self
+                    .edges
+                    .binary_search_by_key(&(from, m.to), |e| (e.from, e.to))
+                {
+                    let old = self.edges[i].weight;
+                    self.edges[i].weight = (old + gain * a).clamp(-1.0, 1.0);
+                    changed += usize::from(old != self.edges[i].weight);
+                }
+            }
+        }
+        changed
+    }
+    /// Weaken actual excitatory inputs to an unproductive winner, independent of edge budget.
+    pub(crate) fn attenuate_winner(&mut self, to: usize) -> usize {
+        let mut changed = 0;
+        for e in &mut self.edges {
+            if e.to == to && e.weight > 0.0 {
+                e.weight *= 0.85;
+                changed += 1;
+            }
+        }
+        changed
+    }
     /// Append unused elements without changing existing IDs, topology or activity.
     pub(crate) fn expand(&mut self, total: usize, max_edges: usize) -> Result<(), Error> {
         if total < self.nodes.len() || max_edges < self.edges.len() {
@@ -399,6 +511,11 @@ impl Network {
         if self.config.balanced_attention != c.balanced_attention {
             self.group_fatigue = [0.0; GROUPS];
         }
+        if self.config.outcome_learning != c.outcome_learning
+            || self.config.plasticity != c.plasticity
+        {
+            self.move_credit.clear();
+        }
         self.config = c;
         Ok(())
     }
@@ -427,6 +544,28 @@ impl Network {
         } else {
             for e in &self.edges {
                 preliminary[e.to] += self.nodes[e.from].activity * e.weight;
+            }
+        }
+        let mut explored = None;
+        if c.outcome_learning {
+            for (i, n) in self.nodes.iter().enumerate() {
+                if matches!(n.role, Role::Receptor(_) | Role::Motivation(_)) {
+                    preliminary[i] = n.role.input(&inputs);
+                }
+            }
+            // Spontaneous excitation competes through SUT, not an external action override.
+            if c.plasticity && draw(&mut self.rng) < 0.15 {
+                let effectors: Vec<_> = self
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, n)| matches!(n.role, Role::Effector(_)).then_some(i))
+                    .collect();
+                if !effectors.is_empty() {
+                    let id = effectors[(draw(&mut self.rng) * effectors.len() as f64) as usize];
+                    preliminary[id] += 0.9;
+                    explored = Some(id);
+                }
             }
         }
         if preliminary.iter().any(|a| !a.is_finite()) {
@@ -495,12 +634,21 @@ impl Network {
             // Fixed sign, local transmission training; provisional reserve edges
             // are governed by the probe rather than this generic update.
             for e in &mut self.edges {
-                if self.nodes[e.to].role == Role::Reserve {
+                if self.nodes[e.to].role == Role::Reserve
+                    || (c.outcome_learning && !matches!(self.nodes[e.to].role, Role::Association))
+                {
                     continue;
                 }
                 let co = self.nodes[e.from].activity * preliminary[e.to];
                 let mag = e.weight.abs();
-                e.weight = (mag * (1.0 - c.decay * (1.0 - co)) + c.rate * co * (1.0 - mag))
+                e.weight = (mag
+                    * (1.0
+                        - if c.outcome_learning {
+                            c.decay.max(0.01)
+                        } else {
+                            c.decay
+                        } * (1.0 - co))
+                    + c.rate * co * (1.0 - mag))
                     .clamp(0.0, 1.0)
                     .copysign(e.weight);
             }
@@ -572,6 +720,7 @@ impl Network {
             && c.form_links
             && self.edges.len() < c.max_edges
             && let Some(to) = selected
+            && (!c.outcome_learning || (self.nodes[to].role == Role::Association && tick % 8 == 0))
         {
             let from = self
                 .nodes
@@ -598,6 +747,19 @@ impl Network {
                 self.edges.insert(idx, edge);
                 new_link = Some(edge);
             }
+        }
+        let mut pruned = 0;
+        if c.outcome_learning && c.plasticity && tick % 16 == 0 {
+            self.edges.retain(|e| {
+                let role = self.nodes[e.to].role;
+                let remove = pruned < 32
+                    && (matches!(role, Role::Receptor(_) | Role::Motivation(_))
+                        || (role == Role::Association && e.weight.abs() < 0.03));
+                if remove {
+                    pruned += 1;
+                }
+                !remove
+            });
         }
         for (i, n) in self.nodes.iter_mut().enumerate() {
             n.activity = activity[i];
@@ -627,6 +789,8 @@ impl Network {
             action,
             reserve_event: event,
             new_link,
+            explored,
+            pruned,
         })
     }
 }
@@ -640,6 +804,10 @@ pub struct Tick {
     pub observation: Observation,
     pub transition: Transition,
     pub outcome: Outcome,
+    #[serde(default)]
+    pub feedback: Option<(f64, usize)>,
+    #[serde(default)]
+    pub delayed_feedback: usize,
 }
 impl Agent {
     pub fn new(network: Network, world: World) -> Self {
@@ -677,15 +845,55 @@ impl Agent {
             return Err(Error::InvalidValue);
         }
         let observation = self.world.observe();
+        let learn = self.network.config.outcome_learning && self.network.config.plasticity;
+        let previous = if learn {
+            self.network
+                .nodes
+                .iter()
+                .map(|n| n.activity)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let transition = self.network.advance(observation)?;
         // No effector selected means a metabolic tick without motor action.
         let outcome = self
             .world
             .apply_with_recovery(transition.action.unwrap_or(Action::Wait), recover)?;
+        let mut delayed_feedback = 0;
+        if learn {
+            self.network.expire_credit();
+        }
+        let feedback = if learn
+            && transition.action.is_some()
+            && let Some(to) = transition.selected
+        {
+            use crate::world::Effect;
+            let signal = match outcome.effect {
+                Effect::Blocked | Effect::Unavailable | Effect::Ate(0) | Effect::Drank(0) => -1.0,
+                Effect::Ate(n) => f64::from(n) / 120.0,
+                Effect::Drank(n) => f64::from(n) / 150.0,
+                Effect::Moved if outcome.after.health < outcome.before.health => -1.0,
+                // No reward for motion itself: do not reinforce endless pacing.
+                _ => 0.0,
+            };
+            let changed = self.network.feedback(to, &previous, signal);
+            if outcome.effect == Effect::Moved && signal >= 0.0 {
+                self.network.remember_move(to, &previous);
+            }
+            if matches!(outcome.effect,Effect::Ate(n)|Effect::Drank(n) if n>0) {
+                delayed_feedback = self.network.reward_recent_moves(signal);
+            }
+            Some((signal, changed))
+        } else {
+            None
+        };
         Ok(Tick {
             observation,
             transition,
             outcome,
+            feedback,
+            delayed_feedback,
         })
     }
 }
@@ -754,6 +962,126 @@ mod tests {
         let t = a.advance().unwrap();
         assert_eq!(t.transition.action, Some(Action::Eat));
         assert_eq!(t.outcome.effect, Effect::Ate(120));
+    }
+    #[test]
+    fn outcome_learning_changes_existing_weights_at_full_capacity() {
+        let c = Config {
+            outcome_learning: true,
+            plasticity: true,
+            form_links: false,
+            reserve_probability: 0.0,
+            max_edges: 1,
+            ..quiet()
+        };
+        let nodes = vec![Node {
+            role: Role::Effector(Action::Drink),
+            activity: 0.9,
+            fatigue: 0.0,
+        }];
+        let edges = vec![Edge {
+            from: 0,
+            to: 0,
+            weight: 0.8,
+        }];
+        for (tile, positive) in [(Tile::Water, true), (Tile::Empty, false)] {
+            let w = World::new(
+                1,
+                1,
+                vec![tile],
+                Position { x: 0, y: 0 },
+                Vitals {
+                    hydration: 300,
+                    ..Vitals::FULL
+                },
+            )
+            .unwrap();
+            let mut a = Agent::new(Network::new(nodes.clone(), edges.clone(), c, 0).unwrap(), w);
+            let t = a.advance().unwrap();
+            assert_eq!(t.feedback, Some((if positive { 1.0 } else { -1.0 }, 1)));
+            let weight = a.network().edges()[0].weight;
+            assert_eq!(a.network().edges().len(), 1);
+            if positive {
+                assert!(weight > 0.8);
+            } else {
+                assert!(weight < 0.8);
+            }
+        }
+    }
+    #[test]
+    fn delayed_move_credit_is_bounded_and_survives_serialization() {
+        let c = Config {
+            outcome_learning: true,
+            max_edges: 1,
+            ..quiet()
+        };
+        let nodes = vec![
+            Node::new(Role::Receptor(0)),
+            Node::new(Role::Effector(Action::East)),
+        ];
+        let mut n = Network::new(
+            nodes,
+            vec![Edge {
+                from: 0,
+                to: 1,
+                weight: 0.2,
+            }],
+            c,
+            42,
+        )
+        .unwrap();
+        n.advance(world().observe()).unwrap();
+        n.remember_move(1, &[1.0, 0.0]);
+        let mut b: Network = serde_json::from_slice(&serde_json::to_vec(&n).unwrap()).unwrap();
+        assert_eq!(n, b);
+        assert_eq!(n.reward_recent_moves(1.0), 1);
+        assert_eq!(b.reward_recent_moves(1.0), 1);
+        assert_eq!(n, b);
+        assert!(n.edges()[0].weight > 0.2);
+        assert_eq!(n.reward_recent_moves(1.0), 0);
+        for _ in 0..12 {
+            n.remember_move(1, &[1.0, 0.0]);
+        }
+        assert_eq!(n.move_credit.len(), MAX_CREDIT_MOVES);
+        let mut child = n.offspring(43);
+        assert!(child.move_credit.is_empty());
+        for _ in 0..33 {
+            n.advance(world().observe()).unwrap();
+        }
+        assert_eq!(n.reward_recent_moves(1.0), 0);
+        child
+            .set_config(Config {
+                outcome_learning: false,
+                ..c
+            })
+            .unwrap();
+        assert!(child.move_credit.is_empty());
+    }
+    #[test]
+    fn outcome_learning_reclaims_useless_inputs_without_new_edges() {
+        let c = Config {
+            outcome_learning: true,
+            plasticity: true,
+            form_links: false,
+            reserve_probability: 0.0,
+            max_edges: 1,
+            ..quiet()
+        };
+        let nodes = vec![
+            Node::new(Role::Receptor(0)),
+            Node::new(Role::Motivation(Need::Water)),
+        ];
+        let edges = vec![Edge {
+            from: 0,
+            to: 1,
+            weight: 1.0,
+        }];
+        let mut n = Network::new(nodes, edges, c, 42).unwrap();
+        for _ in 0..15 {
+            n.advance(world().observe()).unwrap();
+        }
+        assert_eq!(n.edges().len(), 1);
+        assert_eq!(n.advance(world().observe()).unwrap().pruned, 1);
+        assert!(n.edges().is_empty());
     }
     #[test]
     fn all_motor_effectors_move_and_drink_when_selected() {

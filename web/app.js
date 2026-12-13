@@ -83,7 +83,7 @@ function renderSetup(s){
  $("expand").disabled=s.running;$("archiveNow").disabled=s.running;topologyPreview();
 }
 function render(s){state=s;$("tick").textContent=s.tick.toLocaleString("ru-RU");$("active").textContent=s.nodes.filter(n=>n.activity>.01).length;$("growth").textContent=s.nodes.filter(n=>role(n)==="Association").length+" / "+s.nodes.filter(n=>role(n)==="Reserve").length;$("edges").textContent=s.edges.length;$("state").textContent=s.running?"● Выполняется":s.vitals.health?"Ⅱ Пауза":"Агент погиб";$("position").textContent="Клетка "+s.position.x+", "+s.position.y;
- $("saved").textContent=s.status+(s.dirty?" · есть несохранённые изменения":"");$("balanced").checked=!!s.balanced_attention;$("balanced").disabled=s.running;$("learning").checked=s.learning;$("learning").disabled=s.running;document.querySelector('[data-cmd="step"]').disabled=s.running||!s.vitals.health;document.querySelector('[data-cmd="run"]').disabled=s.running||(!s.vitals.health&&!s.auto_offspring);$("tile").disabled=s.running;
+ $("saved").textContent=s.status+(s.dirty?" · есть несохранённые изменения":"");$("outcomeLearning").checked=!!s.outcome_learning;$("outcomeLearning").disabled=s.running;$("balanced").checked=!!s.balanced_attention;$("balanced").disabled=s.running;$("learning").checked=s.learning;$("learning").disabled=s.running;document.querySelector('[data-cmd="step"]').disabled=s.running||!s.vitals.health;document.querySelector('[data-cmd="run"]').disabled=s.running||(!s.vitals.health&&!s.auto_offspring);$("tile").disabled=s.running;
  const v=$("vitals");v.replaceChildren();for(const [k,label,color] of [["energy","Энергия","#93d77c"],["hydration","Вода","#5bb7ef"],["stamina","Выносливость","#aab8c5"],["health","Здоровье","#f18a86"]])bar(v,label,s.vitals[k]/1000,color);
  const g=$("groups");g.replaceChildren();for(let i=0;i<4;i++)bar(g,groups[i],(s.last?.transition.group_scores??s.last?.transition.group_means)?.[i]||0,palette[i]);
  const t=s.last?.transition;$("decision").textContent=t?"Выбор: "+(t.selected==null?"нет":name(s.nodes[t.selected],t.selected))+" · действие: "+(actionNames[s.last.outcome.action]||"—")+" · "+JSON.stringify(s.last.outcome.effect):"Ожидание первого такта";
@@ -93,7 +93,7 @@ function render(s){state=s;$("tick").textContent=s.tick.toLocaleString("ru-RU");
  $("deathCause").textContent=s.vitals.health?"":("Причина гибели: "+(s.death_causes?.join(", ")||"не установлена"));
  $("offspring").disabled=s.running||s.vitals.health>0;
  $("autoOffspring").checked=!!s.auto_offspring;$("penalize").checked=s.auto_penalty!==false;$("renewable").checked=!!s.renewable;$("renewable").disabled=s.running;
- if(readOnly){$("state").textContent="Архив · только чтение";$("liveLink").hidden=false;document.querySelector("nav").hidden=true;for(const id of ["offspring","autoOffspring","penalize","renewable","balanced","learning","tile"]){$(id).disabled=true;}}
+ if(readOnly){$("state").textContent="Архив · только чтение";$("liveLink").hidden=false;document.querySelector("nav").hidden=true;for(const id of ["offspring","autoOffspring","penalize","renewable","balanced","outcomeLearning","learning","tile"]){$(id).disabled=true;}}
  renderStats(s);
  const identity=(s.experiment??0)+":"+s.generation;
  if(!readOnly&&archiveGeneration!==identity){archiveGeneration=identity;refreshArchives();}
@@ -114,6 +114,7 @@ $("restart").onclick=()=>{if(topologyPreview()&&confirm("Архивироват�
 $("autoOffspring").onchange=$("penalize").onchange=()=>cmd({cmd:"auto_offspring",enabled:$("autoOffspring").checked,penalize:$("penalize").checked});
 $("renewable").onchange=()=>cmd({cmd:"renewable",enabled:$("renewable").checked});
 $("speedApply").onclick=()=>cmd({cmd:"speed",value:Number($("speed").value)});
+$("outcomeLearning").onchange=()=>cmd({cmd:"outcome_learning",enabled:$("outcomeLearning").checked});
 $("balanced").onchange=()=>cmd({cmd:"attention",balanced:$("balanced").checked});
 $("learning").onchange=()=>cmd({cmd:"learning",enabled:$("learning").checked});
 $("node").oninput=()=>{if(state)graph();};$("reserve").onchange=()=>{if(state)graph();};

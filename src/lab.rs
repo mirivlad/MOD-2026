@@ -460,6 +460,23 @@ impl Lab {
         if let Some(e) = &t.transition.reserve_event {
             self.event(format!("{e:?}"));
         }
+        if t.delayed_feedback > 0 {
+            self.event(format!(
+                "Отложенное подкрепление перемещений: обновлений весов {}",
+                t.delayed_feedback
+            ));
+        }
+        if t.transition.pruned > 0 {
+            self.event(format!("Освобождено связей: {}", t.transition.pruned));
+        }
+        if let Some((signal, n)) = t.feedback
+            && signal != 0.0
+        {
+            self.event(format!(
+                "Оценка действия {:?}: {signal:+.3}; изменено связей: {n}",
+                t.outcome.action
+            ));
+        }
         if let Some(e) = &t.transition.new_link {
             self.event(format!("Связь {} → {}", e.from, e.to));
         }
@@ -568,8 +585,41 @@ impl Lab {
                     if let Some(from) = network.nodes().iter().position(|n| n.role == *role)
                         && let Some((old, new)) = network.death_penalty(from, to)
                     {
-                        penalty.push(format!("{cause}: #{from} → #{to}: {old:.3} → {new:.3}"));
+                        if old != new {
+                            penalty.push(format!("{cause}: #{from} → #{to}: {old:.3} → {new:.3}"));
+                        } else if !network.config().outcome_learning {
+                            penalty.push(format!(
+                                "{cause}: #{from} → #{to}: достигнут предел {old:.3}"
+                            ));
+                        }
                     }
+                }
+            }
+            if penalty.is_empty()
+                && network.config().outcome_learning
+                && let Some(to) = self
+                    .saved
+                    .last
+                    .as_ref()
+                    .filter(|t| {
+                        matches!(
+                            t.outcome.effect,
+                            Effect::Waited
+                                | Effect::Blocked
+                                | Effect::Unavailable
+                                | Effect::Ate(0)
+                                | Effect::Drank(0)
+                        )
+                    })
+                    .and_then(|t| t.transition.selected)
+                && network
+                    .nodes()
+                    .get(to)
+                    .is_some_and(|n| matches!(n.role, Role::Association | Role::Effector(_)))
+            {
+                let changed = network.attenuate_winner(to);
+                if changed > 0 {
+                    penalty.push(format!("Последний узел #{to}: ослаблено возбуждающих входов {changed} (эвристика, не установленная причина смерти)"));
                 }
             }
             if penalty.is_empty() {
@@ -683,6 +733,7 @@ impl Lab {
             .ok_or("Переполнение номера эксперимента")?;
         let mut c = fresh.agent.network().config();
         c.balanced_attention = self.saved.agent.network().config().balanced_attention;
+        c.outcome_learning = self.saved.agent.network().config().outcome_learning;
         c.plasticity = self.saved.agent.network().config().plasticity;
         fresh.agent.set_config(c).map_err(|e| format!("{e:?}"))?;
         fresh.auto_offspring = self.saved.auto_offspring;
@@ -798,6 +849,23 @@ impl Lab {
                 self.event(format!(
                     "Вмешательство: режим СУТ = {}",
                     if balanced { "C1" } else { "C0" }
+                ));
+                self.dirty = true;
+                self.save()?;
+            }
+            Command::OutcomeLearning { enabled } => {
+                if self.running {
+                    return Err("Сначала пауза".into());
+                }
+                self.save()?;
+                let mut c = self.saved.agent.network().config();
+                c.outcome_learning = enabled;
+                self.saved
+                    .agent
+                    .set_config(c)
+                    .map_err(|e| format!("{e:?}"))?;
+                self.event(format!(
+                    "Вмешательство: обучение на последствиях C2 = {enabled}"
                 ));
                 self.dirty = true;
                 self.save()?;
@@ -966,7 +1034,7 @@ fn state_json(
         "nodes":n.nodes(),"edges":n.edges(),"learning":n.config().plasticity,"last":saved.last,
         "dimensions":w.dimensions(),"tiles":w.tiles(),"position":w.position(),"vitals":w.vitals(),
         "history":saved.history,"events":saved.events,"dirty":dirty,
-        "balanced_attention":n.config().balanced_attention,"generation":saved.generation,"parent":saved.parent,
+        "balanced_attention":n.config().balanced_attention,"outcome_learning":n.config().outcome_learning,"generation":saved.generation,"parent":saved.parent,
         "death_causes":death_context(saved).iter().map(|(s,_)|*s).collect::<Vec<_>>(),
         "stats":saved.stats,"auto_offspring":saved.auto_offspring,"auto_penalty":saved.auto_penalty,
         "renewable":saved.renewable,"archived":archived,"experiment":saved.experiment,"initial_topology":saved.initial_topology,
@@ -993,6 +1061,9 @@ pub enum Command {
     },
     Attention {
         balanced: bool,
+    },
+    OutcomeLearning {
+        enabled: bool,
     },
     AutoOffspring {
         enabled: bool,
@@ -1285,6 +1356,40 @@ mod tests {
                 .all(|n| n.activity == 0.0 && n.fatigue == 0.0)
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn outcome_learning_diagnostic_across_seeds() {
+        for seed in [42, 43, 44, 45, 46] {
+            let mut s = initial(seed).unwrap();
+            let mut c = s.agent.network().config();
+            c.balanced_attention = true;
+            c.outcome_learning = true;
+            s.agent.set_config(c).unwrap();
+            let mut stats = Statistics::new(0, s.agent.world().position());
+            for _ in 0..1000 {
+                if !s.agent.world().vitals().alive() {
+                    break;
+                }
+                let t = s.agent.advance().unwrap();
+                stats.record(&t);
+            }
+            println!(
+                "C2 seed {seed}: age={} moves={} food={} water={} failures={} links={}",
+                s.agent.network().tick(),
+                stats.moves,
+                stats.food,
+                stats.water,
+                stats.attempts.iter().sum::<u64>() - stats.successes.iter().sum::<u64>(),
+                s.agent.network().edges().len()
+            );
+            assert!(s.agent.network().edges().len() <= c.max_edges);
+            s.agent.validate_state().unwrap();
+            let mut b: Saved = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+            assert_eq!(s, b);
+            if s.agent.world().vitals().alive() {
+                assert_eq!(s.agent.advance(), b.agent.advance());
+            }
+        }
     }
     #[test]
     fn compare_attention_variants() {
