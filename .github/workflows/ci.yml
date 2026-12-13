@@ -5,6 +5,7 @@ permissions:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -16,12 +17,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-      - run: cargo +stable fmt --check
-      - run: cargo +stable clippy --locked --all-targets -- -D warnings
-      - run: cargo +stable test --locked
+      - run: rustup toolchain install 1.89.0 --profile minimal --component rustfmt --component clippy
+      - run: cargo +1.89.0 fmt --check
+      - run: cargo +1.89.0 clippy --locked --all-targets -- -D warnings
+      - run: cargo +1.89.0 test --locked
       - run: node --check web/app.js
-      - run: cargo +stable build --release --locked
+      - run: cargo +1.89.0 build --release --locked
       - run: python tests/smoke.py ${{ matrix.binary }}
       - uses: actions/upload-artifact@v4
         with:
